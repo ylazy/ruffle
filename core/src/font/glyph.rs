@@ -6,7 +6,7 @@ use ruffle_render::backend::{RenderBackend, ShapeHandle};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::Transform;
 use std::cell::{Ref, RefCell};
-use swf::{Point, Twips};
+use swf::{Point, Rectangle, Twips};
 
 #[derive(Debug, Clone)]
 enum SwfGlyphOrShape {
@@ -50,6 +50,39 @@ impl GlyphRenderData {
 
     pub fn from_atlas(atlas_glyph: FontAtlasGlyph) -> Self {
         Self::AtlasGlyph(atlas_glyph)
+    }
+
+    pub fn render(&self, context: &mut RenderContext) {
+        use ruffle_render::commands::CommandHandler;
+
+        match self {
+            GlyphRenderData::Shape(shape_handle) => {
+                context
+                    .commands
+                    .render_shape(shape_handle.clone(), context.transform_stack.transform());
+            }
+            GlyphRenderData::AtlasGlyph(atlas_glyph) => {
+                let handle = atlas_glyph.atlas_handle(context.renderer);
+                let Some(handle) = handle else {
+                    return;
+                };
+
+                context.transform_stack.push(&Transform {
+                    matrix: Matrix::translate(atlas_glyph.tx(), atlas_glyph.ty()),
+                    ..Default::default()
+                });
+
+                context.commands.render_bitmap(
+                    handle,
+                    context.transform_stack.transform(),
+                    true,
+                    ruffle_render::bitmap::PixelSnapping::Auto,
+                    atlas_glyph.atlas_region(),
+                );
+
+                context.transform_stack.pop();
+            }
+        }
     }
 }
 
@@ -156,6 +189,24 @@ impl Glyph {
         self.shape.register(renderer)
     }
 
+    pub fn is_none(&self) -> bool {
+        matches!(self.shape, GlyphShape::None)
+    }
+
+    pub fn with_swf_shape_records<R>(
+        &self,
+        f: impl FnOnce(&[swf::ShapeRecord], Rectangle<Twips>) -> R,
+    ) -> Option<R> {
+        match &self.shape {
+            GlyphShape::Swf(glyph) => {
+                let mut glyph = glyph.borrow_mut();
+                let (shape, _) = glyph.shape();
+                Some(f(&shape.shape, shape.shape_bounds))
+            }
+            _ => None,
+        }
+    }
+
     pub fn hit_test(&self, point: Point<Twips>, local_matrix: &Matrix) -> bool {
         self.shape.hit_test(point, local_matrix)
     }
@@ -186,40 +237,11 @@ impl Glyph {
     }
 
     pub fn render(&self, context: &mut RenderContext) {
-        use ruffle_render::commands::CommandHandler;
-
         let Some(render_data) = self.glyph_render_data(context.renderer) else {
             return;
         };
 
-        match render_data {
-            GlyphRenderData::Shape(shape_handle) => {
-                context
-                    .commands
-                    .render_shape(shape_handle, context.transform_stack.transform());
-            }
-            GlyphRenderData::AtlasGlyph(atlas_glyph) => {
-                let handle = atlas_glyph.atlas_handle(context.renderer);
-                let Some(handle) = handle else {
-                    return;
-                };
-
-                context.transform_stack.push(&Transform {
-                    matrix: Matrix::translate(atlas_glyph.tx(), atlas_glyph.ty()),
-                    ..Default::default()
-                });
-
-                context.commands.render_bitmap(
-                    handle,
-                    context.transform_stack.transform(),
-                    true,
-                    ruffle_render::bitmap::PixelSnapping::Auto,
-                    atlas_glyph.atlas_region(),
-                );
-
-                context.transform_stack.pop();
-            }
-        }
+        render_data.render(context);
     }
 }
 

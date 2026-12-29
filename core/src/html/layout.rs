@@ -10,6 +10,8 @@ use crate::html::wrap_line;
 use crate::string::WStr;
 use crate::tag_utils::SwfMovie;
 use gc_arena::Collect;
+use ruffle_render::backend::ShapeHandle;
+use std::cell::RefCell;
 use std::cmp::{Ordering, max, min};
 use std::fmt::{Debug, Formatter};
 use std::mem;
@@ -1052,6 +1054,29 @@ impl<'gc> LayoutLine<'gc> {
     }
 }
 
+/// A pre-merged GPU shape holding up to 64 embedded SWF glyphs from a single
+/// `LayoutBox`, rendered with a single `RenderShape` command.
+#[derive(Clone, Debug)]
+pub struct MergedGlyphChunk {
+    pub x_min: Twips,
+    pub x_max: Twips,
+    pub origin_x: Twips,
+    pub baseline_y: Twips,
+    pub scale: f32,
+    pub shape: ShapeHandle,
+}
+
+/// Lazily populated render cache attached to a [`LayoutBox`].
+/// Automatically dropped when `EditText::relayout` rebuilds the layout.
+#[derive(Clone, Debug, Default)]
+pub struct LayoutBoxRenderCache {
+    /// Frames this box has been rendered without relayout; merging is deferred
+    /// until the second render so interactive typing avoids per-keystroke tessellation.
+    pub render_hits: u8,
+    /// `None` = not yet attempted, `Some(vec)` = built (empty means not mergeable).
+    pub merged_chunks: Option<Vec<MergedGlyphChunk>>,
+}
+
 /// A `LayoutBox` represents a single content box within a layout.
 ///
 /// The content of each box is determined by [`LayoutContent`].
@@ -1071,6 +1096,9 @@ pub struct LayoutBox<'gc> {
     content: LayoutContent<'gc>,
 
     last_in_line: bool,
+
+    #[collect(require_static)]
+    render_cache: RefCell<LayoutBoxRenderCache>,
 }
 
 /// Represents different content modes of a given `LayoutBox`.
@@ -1204,6 +1232,7 @@ impl<'gc> LayoutBox<'gc> {
                 underline: span.style.underline,
             },
             last_in_line: false,
+            render_cache: RefCell::new(LayoutBoxRenderCache::default()),
         }
     }
 
@@ -1220,6 +1249,7 @@ impl<'gc> LayoutBox<'gc> {
                 params,
             },
             last_in_line: false,
+            render_cache: RefCell::new(LayoutBoxRenderCache::default()),
         }
     }
 
@@ -1233,7 +1263,12 @@ impl<'gc> LayoutBox<'gc> {
             bounds: Default::default(),
             content: LayoutContent::Drawing { position, drawing },
             last_in_line: false,
+            render_cache: RefCell::new(LayoutBoxRenderCache::default()),
         }
+    }
+
+    pub fn render_cache(&self) -> &RefCell<LayoutBoxRenderCache> {
+        &self.render_cache
     }
 
     pub fn bounds(&self) -> BoxBounds<Twips> {

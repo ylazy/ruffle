@@ -22,12 +22,12 @@ use crate::events::{
     ClipEvent, ClipEventResult, ImeCursorArea, ImeEvent, ImeNotification, ImePurpose,
     PlayerNotification, TextControlCode,
 };
-use crate::font::{FontLike, FontType, TextRenderSettings};
+use crate::font::{EvalParameters, FontLike, FontSet, FontType, TextRenderSettings};
 use crate::html;
 use crate::html::StyleSheet;
 use crate::html::{
     FormatSpans, Layout, LayoutBox, LayoutContent, LayoutContext, LayoutLine, LayoutMetrics,
-    Position, TextFormat,
+    MergedGlyphChunk, Position, TextFormat,
 };
 use crate::player::PlayerRuntime;
 use crate::string::{AvmString, SwfStrExt as _, WStr, WString, utils as string_utils};
@@ -41,6 +41,8 @@ use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::{Avm2Enum, istr};
+use ruffle_render::backend::RenderBackend;
+use ruffle_render::backend::null::NullBitmapSource;
 use ruffle_render::commands::Command as RenderCommand;
 use ruffle_render::commands::CommandHandler;
 use ruffle_render::matrix::Matrix;
@@ -49,7 +51,10 @@ use ruffle_render::transform::Transform;
 use ruffle_wstr::WStrToUtf8;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::VecDeque;
-use swf::{CharacterId, Color, ColorTransform, Point, Rectangle, Twips};
+use swf::{
+    CharacterId, Color, ColorTransform, FillStyle, Fixed8, Point, Rectangle, Shape, ShapeFlag,
+    ShapeRecord, ShapeStyles, StyleChangeData, Twips,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::interactive::Avm2MousePick;
@@ -1124,16 +1129,63 @@ impl<'gc> EditText<'gc> {
         }
     }
 
+    /// Compute the visible clip rectangle in layout coordinate space by intersecting
+    /// this field's bounds, optional `scrollRect`, and (when on-screen) the stage viewport.
+    /// Returns `Some(None)` if the visible intersection is completely empty.
+    fn compute_visible_layout_clip(
+        self,
+        context: &RenderContext<'_, 'gc>,
+    ) -> Option<Option<Rectangle<Twips>>> {
+        let mut local_clip = self.0.bounds.get();
+
+        if let Some(scroll_rect) = self.scroll_rect() {
+            local_clip = intersect_rects(local_clip, scroll_rect)?;
+        }
+
+        if !context.is_offscreen
+            && let Some(world_to_local) =
+                (context.stage.base().matrix() * self.local_to_global_matrix()).inverse()
+        {
+            let viewport_local = world_to_local * context.stage.view_bounds();
+            local_clip = intersect_rects(local_clip, viewport_local)?;
+        }
+
+        Some(self.local_to_layout_matrix().map(|m| m * local_clip))
+    }
+
     /// Render lines according to the given procedure.
     ///
     /// This skips invisible lines.
-    fn render_lines<F>(self, context: &mut RenderContext<'_, 'gc>, mut f: F)
-    where
+    fn render_lines<F>(
+        self,
+        context: &mut RenderContext<'_, 'gc>,
+        visible_clip: Option<Rectangle<Twips>>,
+        mut f: F,
+    ) where
         F: FnMut(&mut RenderContext<'_, 'gc>, &LayoutLine<'gc>),
     {
+        let visible_selection = self.visible_selection();
+        let caret_pos = visible_selection
+            .filter(|s| s.is_caret())
+            .map(|s| s.start());
+
         // Skip lines that are off-screen.
         let lines_to_skip = self.scroll().saturating_sub(1);
         for line in self.0.layout.borrow().lines().iter().skip(lines_to_skip) {
+            if let Some(clip) = visible_clip {
+                let line_has_caret = caret_pos
+                    .is_some_and(|pos| pos >= line.start() && pos <= line.end().saturating_add(1));
+                if !line_has_caret {
+                    let b = line.bounds();
+                    let top = b.offset_y();
+                    let bottom = b.extent_y()
+                        + line.descent().max(Twips::ZERO)
+                        + line.leading().max(Twips::ZERO);
+                    if bottom < clip.y_min || top > clip.y_max {
+                        continue;
+                    }
+                }
+            }
             f(context, line);
         }
     }
@@ -1142,16 +1194,21 @@ impl<'gc> EditText<'gc> {
     fn render_text(
         self,
         context: &mut RenderContext<'_, 'gc>,
+        visible_clip: Option<Rectangle<Twips>>,
         render_state: &mut EditTextRenderState,
     ) {
-        self.render_selection_background(context);
-        self.render_lines(context, |context, line| {
-            self.render_layout_line(context, line, render_state);
+        self.render_selection_background(context, visible_clip);
+        self.render_lines(context, visible_clip, |context, line| {
+            self.render_layout_line(context, line, visible_clip, render_state);
         });
     }
 
     /// Render the selection background.
-    fn render_selection_background(self, context: &mut RenderContext<'_, 'gc>) {
+    fn render_selection_background(
+        self,
+        context: &mut RenderContext<'_, 'gc>,
+        visible_clip: Option<Rectangle<Twips>>,
+    ) {
         let Some(selection) = self.visible_selection() else {
             return;
         };
@@ -1161,7 +1218,7 @@ impl<'gc> EditText<'gc> {
 
         let (start, end) = (selection.start(), selection.end());
 
-        self.render_lines(context, |context, line| {
+        self.render_lines(context, visible_clip, |context, line| {
             self.render_selection_background_for_line(context, line, start, end)
         });
     }
@@ -1227,11 +1284,12 @@ impl<'gc> EditText<'gc> {
         self,
         context: &mut RenderContext<'_, 'gc>,
         line: &LayoutLine<'gc>,
+        visible_clip: Option<Rectangle<Twips>>,
         render_state: &mut EditTextRenderState,
     ) {
         let max_descent = line.descent();
         for layout_box in line.boxes_iter() {
-            self.render_layout_box(context, layout_box, render_state, max_descent);
+            self.render_layout_box(context, layout_box, visible_clip, render_state, max_descent);
         }
     }
 
@@ -1240,6 +1298,7 @@ impl<'gc> EditText<'gc> {
         self,
         context: &mut RenderContext<'_, 'gc>,
         lbox: &LayoutBox<'gc>,
+        visible_clip: Option<Rectangle<Twips>>,
         render_state: &mut EditTextRenderState,
         max_descent: Twips,
     ) {
@@ -1251,17 +1310,11 @@ impl<'gc> EditText<'gc> {
         //   (maybe we could cull-before-render all glyphs, thus removing the need for masking?)
         // [KJ] FP always displays the first visible line (sometimes masked, sometimes sticking out of bounds),
         //      culls any other line which is not fully visible; masking is always used for left/right bounds
-        // TODO: also cull text that's simply out of screen, just like we cull whole DOs in render_self().
         if origin.y() + Self::GUTTER - self.0.vertical_scroll_offset()
             > self.0.bounds.get().height()
         {
             return;
         }
-
-        context.transform_stack.push(&Transform {
-            matrix: Matrix::translate(origin.x(), origin.y()),
-            ..Default::default()
-        });
 
         let visible_selection = self.visible_selection();
 
@@ -1285,6 +1338,22 @@ impl<'gc> EditText<'gc> {
             None
         };
 
+        // Horizontal box-level culling against visible clip rect (keep conservative margin for italic/overhang).
+        if let Some(clip) = visible_clip
+            && caret.is_none()
+        {
+            let b = lbox.bounds();
+            let margin = Twips::from_pixels(24.0).max(b.height());
+            if b.extent_x() + margin < clip.x_min || b.offset_x() - margin > clip.x_max {
+                return;
+            }
+        }
+
+        context.transform_stack.push(&Transform {
+            matrix: Matrix::translate(origin.x(), origin.y()),
+            ..Default::default()
+        });
+
         let start = if let LayoutContent::Text { start, .. } = &lbox.content() {
             *start
         } else {
@@ -1302,42 +1371,145 @@ impl<'gc> EditText<'gc> {
             let ascent = metrics.ascent(params.height());
             let descent = metrics.descent(params.height());
             let caret_height = ascent + descent;
-            let mut caret_x = Twips::ZERO;
-            font.evaluate(
-                text,
-                params,
-                |pos, transform, glyph, advance, x| {
-                    if glyph.renderable(context) {
-                        // If it's highlighted, override the color.
-                        if matches!(visible_selection, Some(visible_selection) if visible_selection.contains(start + pos)) {
-                            let color_transform = match context.player_runtime {
-                                PlayerRuntime::AIR => ColorTransform::multiply_from(Color::BLACK),
-                                PlayerRuntime::FlashPlayer => ColorTransform::IDENTITY,
-                            };
-                            context.transform_stack.push(&Transform {
-                                matrix: transform.matrix,
-                                color_transform,
-                                perspective_projection: transform.perspective_projection,
-                                tz: transform.tz,
-                            });
-                        } else {
-                            context.transform_stack.push(transform);
-                        }
-                        glyph.render(context);
-                        context.transform_stack.pop();
-                    }
 
-                    // Update caret position
-                    if let Some(caret) = caret {
-                        if pos == caret {
-                            caret_x = x;
-                        } else if caret > 0 && pos == caret - 1 {
-                            // The caret may be rendered at the end, after all glyphs.
-                            caret_x = x + advance;
-                        }
-                    }
-                },
+            let range_selection_overlaps = matches!(
+                visible_selection,
+                Some(sel) if !sel.is_caret() && sel.start() < lbox.end() && sel.end() > lbox.start()
             );
+
+            let box_clip_x = visible_clip.map(|clip| {
+                let margin = params.height().max(Twips::from_pixels(16.0));
+                (
+                    clip.x_min - origin.x() - margin,
+                    clip.x_max - origin.x() + margin,
+                )
+            });
+
+            // Fast path: reuse or lazily build 64-glyph merged SWF vector chunks so static
+            // text fields issue O(visible_chunks) GPU draw calls instead of one per character.
+            let base_transform = context.transform_stack.transform();
+            let effective_opaque = params.color.a == 255
+                && base_transform.color_transform.a_multiply >= Fixed8::ONE
+                && base_transform.color_transform.a_add >= 0;
+            let can_use_merged = lbox.is_text_box()
+                && !range_selection_overlaps
+                && effective_opaque
+                && params.letter_spacing >= Twips::ZERO
+                && text.len() >= 2;
+
+            let rendered_via_merged = if can_use_merged {
+                let mut cache = lbox.render_cache().borrow_mut();
+                if cache.merged_chunks.is_none() {
+                    if cache.render_hits >= 1 {
+                        cache.merged_chunks = Some(build_merged_swf_chunks(
+                            text,
+                            font,
+                            params,
+                            context.renderer,
+                        ));
+                    } else {
+                        cache.render_hits = cache.render_hits.saturating_add(1);
+                    }
+                }
+
+                if let Some(chunks) = cache.merged_chunks.as_ref()
+                    && !chunks.is_empty()
+                {
+                    let mut color_transform = ColorTransform::default();
+                    color_transform.set_mult_color(params.color);
+                    let combined_ct = base_transform.color_transform * color_transform;
+
+                    for chunk in chunks {
+                        if let Some((min_x, max_x)) = box_clip_x
+                            && (chunk.x_max < min_x || chunk.x_min > max_x)
+                        {
+                            continue;
+                        }
+                        let chunk_matrix = Matrix {
+                            a: chunk.scale,
+                            b: 0.0,
+                            c: 0.0,
+                            d: chunk.scale,
+                            tx: chunk.origin_x,
+                            ty: chunk.baseline_y,
+                        };
+                        context.commands.render_shape(
+                            chunk.shape.clone(),
+                            Transform {
+                                matrix: base_transform.matrix * chunk_matrix,
+                                color_transform: combined_ct,
+                                perspective_projection: base_transform.perspective_projection,
+                                tz: base_transform.tz,
+                            },
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let mut caret_x = Twips::ZERO;
+            if rendered_via_merged {
+                if let Some(caret_rel) = caret
+                    && let LayoutContent::Text { char_end_pos, .. } = lbox.content()
+                {
+                    caret_x = if caret_rel == 0 {
+                        Twips::ZERO
+                    } else {
+                        char_end_pos
+                            .get(caret_rel - 1)
+                            .or_else(|| char_end_pos.last())
+                            .copied()
+                            .unwrap_or(Twips::ZERO)
+                    };
+                }
+            } else {
+                font.evaluate(
+                    text,
+                    params,
+                    |pos, transform, glyph, advance, x| {
+                        // Horizontal glyph culling against visible clip rect.
+                        let glyph_visible = match box_clip_x {
+                            Some((min_x, max_x)) => x + advance >= min_x && x <= max_x,
+                            None => true,
+                        };
+                        if glyph_visible
+                            && let Some(render_data) = glyph.glyph_render_data(context.renderer)
+                        {
+                            // If it's highlighted, override the color.
+                            if matches!(visible_selection, Some(visible_selection) if visible_selection.contains(start + pos)) {
+                                let color_transform = match context.player_runtime {
+                                    PlayerRuntime::AIR => ColorTransform::multiply_from(Color::BLACK),
+                                    PlayerRuntime::FlashPlayer => ColorTransform::IDENTITY,
+                                };
+                                context.transform_stack.push(&Transform {
+                                    matrix: transform.matrix,
+                                    color_transform,
+                                    perspective_projection: transform.perspective_projection,
+                                    tz: transform.tz,
+                                });
+                            } else {
+                                context.transform_stack.push(transform);
+                            }
+                            render_data.render(context);
+                            context.transform_stack.pop();
+                        }
+
+                        // Update caret position
+                        if let Some(caret) = caret {
+                            if pos == caret {
+                                caret_x = x;
+                            } else if caret > 0 && pos == caret - 1 {
+                                // The caret may be rendered at the end, after all glyphs.
+                                caret_x = x + advance;
+                            }
+                        }
+                    },
+                );
+            }
 
             if caret.is_some() {
                 self.render_caret(context, caret_x, caret_height, params.color, render_state);
@@ -2747,6 +2919,8 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
             }
         }
 
+        let visible_layout_clip = self.compute_visible_layout_clip(context);
+
         context.commands.push_mask();
 
         let mask_bounds = self.0.bounds.get().grow_x(-Self::GUTTER);
@@ -2764,7 +2938,9 @@ impl<'gc> TDisplayObject<'gc> for EditText<'gc> {
         });
 
         let mut render_state = Default::default();
-        self.render_text(context, &mut render_state);
+        if let Some(clip) = visible_layout_clip {
+            self.render_text(context, clip, &mut render_state);
+        }
 
         self.render_debug_boxes(
             context,
@@ -3691,4 +3867,215 @@ struct EditTextRenderState {
     /// Used for delaying rendering the caret, so that it's
     /// rendered outside of the text mask.
     draw_caret_command: Option<RenderCommand>,
+}
+
+fn intersect_rects(a: Rectangle<Twips>, b: Rectangle<Twips>) -> Option<Rectangle<Twips>> {
+    let x_min = a.x_min.max(b.x_min);
+    let y_min = a.y_min.max(b.y_min);
+    let x_max = a.x_max.min(b.x_max);
+    let y_max = a.y_max.min(b.y_max);
+    if x_min >= x_max || y_min >= y_max {
+        None
+    } else {
+        Some(Rectangle {
+            x_min,
+            x_max,
+            y_min,
+            y_max,
+        })
+    }
+}
+
+/// Merges embedded SWF glyphs in a `LayoutBox` into chunks of up to 64 glyphs each,
+/// returning an empty `Vec` if the box contains non-SWF glyphs (e.g. device/atlas fonts).
+fn build_merged_swf_chunks(
+    text: &WStr,
+    font: FontSet<'_>,
+    params: EvalParameters,
+    renderer: &mut dyn RenderBackend,
+) -> Vec<MergedGlyphChunk> {
+    const MAX_GLYPHS_PER_CHUNK: usize = 64;
+    const MAX_EM_OFFSET: f64 = 500_000.0;
+
+    let mut chunks = Vec::new();
+    let mut records: Vec<ShapeRecord> = Vec::new();
+    let mut chunk_bounds = Rectangle::INVALID;
+    let mut chunk_glyphs: usize = 0;
+    let mut chunk_origin_x = Twips::ZERO;
+    let mut chunk_baseline_y = Twips::ZERO;
+    let mut chunk_scale: f32 = 0.0;
+    let mut chunk_x_min = Twips::ZERO;
+    let mut chunk_x_max = Twips::ZERO;
+    let mut abort = false;
+
+    let flush_chunk = |chunks: &mut Vec<MergedGlyphChunk>,
+                       records: &mut Vec<ShapeRecord>,
+                       chunk_bounds: &mut Rectangle<Twips>,
+                       chunk_glyphs: &mut usize,
+                       origin_x: Twips,
+                       baseline_y: Twips,
+                       scale: f32,
+                       x_min: Twips,
+                       x_max: Twips,
+                       renderer: &mut dyn RenderBackend| {
+        if *chunk_glyphs == 0 || records.is_empty() {
+            *chunk_glyphs = 0;
+            records.clear();
+            *chunk_bounds = Rectangle::INVALID;
+            return;
+        }
+        let shape = Shape {
+            version: 2,
+            id: 0,
+            shape_bounds: *chunk_bounds,
+            edge_bounds: *chunk_bounds,
+            flags: ShapeFlag::HAS_SCALING_STROKES | ShapeFlag::NON_ZERO_WINDING_RULE,
+            styles: ShapeStyles {
+                fill_styles: vec![FillStyle::Color(Color::WHITE)],
+                line_styles: vec![],
+            },
+            shape: std::mem::take(records),
+        };
+        let handle = renderer.register_shape((&shape).into(), &NullBitmapSource);
+        chunks.push(MergedGlyphChunk {
+            x_min,
+            x_max,
+            origin_x,
+            baseline_y,
+            scale,
+            shape: handle,
+        });
+        *chunk_glyphs = 0;
+        *chunk_bounds = Rectangle::INVALID;
+    };
+
+    font.evaluate(text, params, |_pos, transform, glyph, advance, x| {
+        if abort || glyph.is_none() {
+            return;
+        }
+        if !glyph.rendered_at_baseline() {
+            abort = true;
+            return;
+        }
+        let scale = transform.matrix.a;
+        if scale <= 0.0 || (transform.matrix.a - transform.matrix.d).abs() > f32::EPSILON {
+            abort = true;
+            return;
+        }
+        let baseline_y = transform.matrix.ty;
+
+        let needs_flush = chunk_glyphs >= MAX_GLYPHS_PER_CHUNK
+            || (chunk_glyphs > 0
+                && (scale != chunk_scale
+                    || baseline_y != chunk_baseline_y
+                    || ((x - chunk_origin_x).get() as f64 / scale as f64).abs() > MAX_EM_OFFSET));
+        if needs_flush {
+            flush_chunk(
+                &mut chunks,
+                &mut records,
+                &mut chunk_bounds,
+                &mut chunk_glyphs,
+                chunk_origin_x,
+                chunk_baseline_y,
+                chunk_scale,
+                chunk_x_min,
+                chunk_x_max,
+                renderer,
+            );
+        }
+
+        if chunk_glyphs == 0 {
+            chunk_origin_x = x;
+            chunk_baseline_y = baseline_y;
+            chunk_scale = scale;
+            chunk_x_min = x;
+            chunk_x_max = x + advance;
+        }
+
+        let em_dx = ((x - chunk_origin_x).get() as f64 / scale as f64).round() as i32;
+        let em_offset = Twips::new(em_dx);
+
+        let appended = glyph.with_swf_shape_records(|glyph_records, glyph_bounds| {
+            if glyph_records.is_empty() {
+                return true;
+            }
+            if glyph_records
+                .iter()
+                .any(|r| matches!(r, ShapeRecord::StyleChange(sc) if sc.new_styles.is_some()))
+            {
+                return false;
+            }
+
+            records.push(ShapeRecord::StyleChange(Box::new(StyleChangeData {
+                move_to: Some(Point::new(em_offset, Twips::ZERO)),
+                fill_style_0: Some(0),
+                fill_style_1: Some(0),
+                line_style: Some(0),
+                new_styles: None,
+            })));
+            for rec in glyph_records {
+                match rec {
+                    ShapeRecord::StyleChange(sc) => {
+                        let mut shifted = (**sc).clone();
+                        if let Some(p) = shifted.move_to.as_mut() {
+                            p.x += em_offset;
+                        }
+                        records.push(ShapeRecord::StyleChange(Box::new(shifted)));
+                    }
+                    ShapeRecord::StraightEdge { delta } => {
+                        records.push(ShapeRecord::StraightEdge { delta: *delta });
+                    }
+                    ShapeRecord::CurvedEdge {
+                        control_delta,
+                        anchor_delta,
+                    } => {
+                        records.push(ShapeRecord::CurvedEdge {
+                            control_delta: *control_delta,
+                            anchor_delta: *anchor_delta,
+                        });
+                    }
+                }
+            }
+            if glyph_bounds.is_valid() {
+                let shifted_bounds = Rectangle {
+                    x_min: glyph_bounds.x_min + em_offset,
+                    x_max: glyph_bounds.x_max + em_offset,
+                    y_min: glyph_bounds.y_min,
+                    y_max: glyph_bounds.y_max,
+                };
+                chunk_bounds = chunk_bounds.union(&shifted_bounds);
+            }
+            true
+        });
+
+        match appended {
+            Some(true) => {
+                chunk_glyphs += 1;
+                chunk_x_min = chunk_x_min.min(x);
+                chunk_x_max = chunk_x_max.max(x + advance);
+            }
+            _ => {
+                abort = true;
+            }
+        }
+    });
+
+    if abort {
+        return Vec::new();
+    }
+
+    flush_chunk(
+        &mut chunks,
+        &mut records,
+        &mut chunk_bounds,
+        &mut chunk_glyphs,
+        chunk_origin_x,
+        chunk_baseline_y,
+        chunk_scale,
+        chunk_x_min,
+        chunk_x_max,
+        renderer,
+    );
+
+    chunks
 }
