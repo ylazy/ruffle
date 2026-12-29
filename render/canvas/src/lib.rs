@@ -1090,6 +1090,91 @@ fn swf_shape_to_canvas_commands(
                     },
                 });
             }
+            DrawPath::BitmapTriangles {
+                bitmap_id,
+                is_smoothed,
+                is_repeating,
+                vertices,
+                indices,
+            } => {
+                let Some(bitmap_size) = bitmap_source.bitmap_size(*bitmap_id) else {
+                    continue;
+                };
+                let Some(handle) = bitmap_source.bitmap_handle(*bitmap_id, backend) else {
+                    continue;
+                };
+                let bitmap_data = as_bitmap_data(&handle);
+                let repeat = if !is_repeating { "no-repeat" } else { "repeat" };
+                let bw = f64::from(bitmap_size.width);
+                let bh = f64::from(bitmap_size.height);
+
+                for tri in indices.as_chunks::<3>().0 {
+                    let v0 = vertices[tri[0] as usize];
+                    let v1 = vertices[tri[1] as usize];
+                    let v2 = vertices[tri[2] as usize];
+
+                    let x0 = v0.point.x.to_pixels();
+                    let y0 = v0.point.y.to_pixels();
+                    let x1 = v1.point.x.to_pixels();
+                    let y1 = v1.point.y.to_pixels();
+                    let x2 = v2.point.x.to_pixels();
+                    let y2 = v2.point.y.to_pixels();
+
+                    let s0x = f64::from(v0.u) * bw;
+                    let s0y = f64::from(v0.v) * bh;
+                    let du1 = f64::from(v1.u) * bw - s0x;
+                    let dv1 = f64::from(v1.v) * bh - s0y;
+                    let du2 = f64::from(v2.u) * bw - s0x;
+                    let dv2 = f64::from(v2.v) * bh - s0y;
+                    let det = du1 * dv2 - du2 * dv1;
+                    if det.abs() <= 1e-8 {
+                        continue;
+                    }
+
+                    let inv_det = 1.0 / det;
+                    let dx1 = x1 - x0;
+                    let dy1 = y1 - y0;
+                    let dx2 = x2 - x0;
+                    let dy2 = y2 - y0;
+                    let a = (dx1 * dv2 - dx2 * dv1) * inv_det;
+                    let b = (dy1 * dv2 - dy2 * dv1) * inv_det;
+                    let c = (dx2 * du1 - dx1 * du2) * inv_det;
+                    let d = (dy2 * du1 - dy1 * du2) * inv_det;
+                    let tx = x0 - a * s0x - c * s0y;
+                    let ty = y0 - b * s0x - d * s0y;
+
+                    let Ok(Some(pattern)) = backend
+                        .context
+                        .create_pattern_with_html_canvas_element(&bitmap_data.canvas, repeat)
+                    else {
+                        continue;
+                    };
+                    let matrix = Matrix {
+                        a: a as f32,
+                        b: b as f32,
+                        c: c as f32,
+                        d: d as f32,
+                        tx: Twips::from_pixels(tx),
+                        ty: Twips::from_pixels(ty),
+                    };
+                    pattern.set_transform(matrix.to_dom_matrix().unchecked_ref());
+
+                    let canvas_path = Path2d::new().expect("Path2d constructor must succeed");
+                    canvas_path.move_to(x0, y0);
+                    canvas_path.line_to(x1, y1);
+                    canvas_path.line_to(x2, y2);
+                    canvas_path.close_path();
+
+                    canvas_data.push(CanvasDrawCommand::Fill {
+                        path: canvas_path,
+                        fill_style: CanvasFillStyle::Bitmap(CanvasBitmap {
+                            pattern,
+                            matrix,
+                            smoothed: *is_smoothed,
+                        }),
+                    });
+                }
+            }
         }
     }
 

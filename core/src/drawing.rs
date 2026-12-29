@@ -3,7 +3,8 @@ use ruffle_render::backend::{RenderBackend, ShapeHandle};
 use ruffle_render::bitmap::{BitmapHandle, BitmapInfo, BitmapSize, BitmapSource};
 use ruffle_render::commands::CommandHandler;
 use ruffle_render::shape_utils::{
-    DistilledShape, DrawCommand, DrawPath, FillRule, cubic_curve_bounds, quadratic_curve_bounds,
+    DistilledShape, DrawCommand, DrawPath, FillRule, TriangleVertex, cubic_curve_bounds,
+    quadratic_curve_bounds,
 };
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -179,6 +180,91 @@ impl Drawing {
         self.mark_dirty()
     }
 
+    pub fn has_bitmap_fill(&self) -> bool {
+        matches!(
+            self.current_fill.as_ref().map(|f| &f.style),
+            Some(FillStyle::Bitmap { .. })
+        )
+    }
+
+    pub fn draw_bitmap_triangles(&mut self, vertices: Vec<TriangleVertex>, indices: Vec<u32>) {
+        let Some((bitmap_id, is_smoothed, is_repeating)) =
+            self.current_fill
+                .as_ref()
+                .and_then(|fill| match fill.style {
+                    FillStyle::Bitmap {
+                        id,
+                        is_smoothed,
+                        is_repeating,
+                        ..
+                    } => Some((id, is_smoothed, is_repeating)),
+                    _ => None,
+                })
+        else {
+            return;
+        };
+
+        if vertices.is_empty() || indices.len() < 3 {
+            return;
+        }
+
+        // Preserve draw order by flushing any preceding geometry in the active fill.
+        self.close_path();
+        if let Some(fill) = self.current_fill.as_mut()
+            && fill.commands.len() > 1
+        {
+            let flushed =
+                std::mem::replace(&mut fill.commands, vec![DrawCommand::MoveTo(self.cursor)]);
+            let style = fill.style.clone();
+            let rule = fill.rule;
+            self.paths.push(DrawingPath::Fill(DrawingFill {
+                style,
+                rule,
+                commands: flushed,
+            }));
+        }
+        self.paths
+            .extend(self.pending_lines.drain(..).map(DrawingPath::Line));
+
+        let stroke_width = self
+            .current_line
+            .as_ref()
+            .map(|l| l.style.width())
+            .unwrap_or(Twips::ZERO);
+        let half_stroke = stroke_width / 2;
+
+        for tri in indices.as_chunks::<3>().0 {
+            let a = vertices[tri[0] as usize].point;
+            let b = vertices[tri[1] as usize].point;
+            let c = vertices[tri[2] as usize].point;
+
+            for pt in [a, b, c] {
+                self.edge_bounds = self.edge_bounds.encompass(pt);
+                self.shape_bounds = self
+                    .shape_bounds
+                    .encompass(Point::new(pt.x - half_stroke, pt.y - half_stroke))
+                    .encompass(Point::new(pt.x + half_stroke, pt.y + half_stroke));
+            }
+
+            if let Some(line) = &mut self.current_line {
+                line.commands.push(DrawCommand::MoveTo(a));
+                line.commands.push(DrawCommand::LineTo(b));
+                line.commands.push(DrawCommand::LineTo(c));
+                line.commands.push(DrawCommand::LineTo(a));
+            }
+        }
+
+        self.paths
+            .push(DrawingPath::BitmapTriangles(DrawingBitmapTriangles {
+                bitmap_id,
+                is_smoothed,
+                is_repeating,
+                vertices,
+                indices,
+            }));
+        self.mark_dirty();
+    }
+
     pub fn add_bitmap(&mut self, bitmap: BitmapInfo) -> u16 {
         let id = self.bitmaps.len() as u16;
         self.bitmaps.push(bitmap);
@@ -215,6 +301,15 @@ impl Drawing {
                         style: Cow::Borrowed(&line.style),
                         commands: line.commands.to_owned(),
                         is_closed: line.is_closed,
+                    });
+                }
+                DrawingPath::BitmapTriangles(tris) => {
+                    paths.push(DrawPath::BitmapTriangles {
+                        bitmap_id: tris.bitmap_id,
+                        is_smoothed: tris.is_smoothed,
+                        is_repeating: tris.is_repeating,
+                        vertices: tris.vertices.clone(),
+                        indices: tris.indices.clone(),
                     });
                 }
             }
@@ -303,6 +398,16 @@ impl Drawing {
                         local_matrix,
                     ) {
                         return true;
+                    }
+                }
+                DrawingPath::BitmapTriangles(tris) => {
+                    for tri in tris.indices.as_chunks::<3>().0 {
+                        let a = tris.vertices[tri[0] as usize].point;
+                        let b = tris.vertices[tri[1] as usize].point;
+                        let c = tris.vertices[tri[2] as usize].point;
+                        if point_in_triangle(point, a, b, c) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -397,9 +502,41 @@ struct DrawingLine {
 }
 
 #[derive(Debug, Clone)]
+struct DrawingBitmapTriangles {
+    bitmap_id: u16,
+    is_smoothed: bool,
+    is_repeating: bool,
+    vertices: Vec<TriangleVertex>,
+    indices: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
 enum DrawingPath {
     Fill(DrawingFill),
     Line(DrawingLine),
+    BitmapTriangles(DrawingBitmapTriangles),
+}
+
+fn point_in_triangle(p: Point<Twips>, a: Point<Twips>, b: Point<Twips>, c: Point<Twips>) -> bool {
+    fn cross(o: Point<Twips>, u: Point<Twips>, v: Point<Twips>) -> i64 {
+        let ux = (u.x.get() - o.x.get()) as i64;
+        let uy = (u.y.get() - o.y.get()) as i64;
+        let vx = (v.x.get() - o.x.get()) as i64;
+        let vy = (v.y.get() - o.y.get()) as i64;
+        ux * vy - uy * vx
+    }
+
+    if cross(a, b, c) == 0 {
+        return false;
+    }
+
+    let d1 = cross(p, a, b);
+    let d2 = cross(p, b, c);
+    let d3 = cross(p, c, a);
+
+    let has_neg = d1 < 0 || d2 < 0 || d3 < 0;
+    let has_pos = d1 > 0 || d2 > 0 || d3 > 0;
+    !(has_neg && has_pos)
 }
 
 fn stretch_bounds(

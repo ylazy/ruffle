@@ -111,6 +111,15 @@ pub fn calculate_shape_bounds(shape_records: &[swf::ShapeRecord]) -> swf::Rectan
     bounds
 }
 
+/// A single vertex of a UVT-mapped triangle drawn via `Graphics.drawTriangles`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct TriangleVertex {
+    pub point: swf::Point<Twips>,
+    pub u: f32,
+    pub v: f32,
+    pub t: f32,
+}
+
 /// `DrawPath` represents a solid fill or a stroke.
 /// Fills are always closed paths, while strokes may be open or closed.
 /// Closed paths will have the first point equal to the last point.
@@ -126,6 +135,15 @@ pub enum DrawPath<'a> {
         style: Cow<'a, FillStyle>,
         commands: Vec<DrawCommand>,
         winding_rule: FillRule,
+    },
+    /// Pre-triangulated bitmap fill with explicit per-vertex UVT texture coordinates
+    /// (from `Graphics.drawTriangles` / `GraphicsTrianglePath`).
+    BitmapTriangles {
+        bitmap_id: CharacterId,
+        is_smoothed: bool,
+        is_repeating: bool,
+        vertices: Vec<TriangleVertex>,
+        indices: Vec<u32>,
     },
 }
 

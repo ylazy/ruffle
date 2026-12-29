@@ -105,6 +105,15 @@ impl PendingDraw {
                     .add(&vertices)
                     .expect("Mesh vertex buffer was too large!")
             }
+            TessDrawType::BitmapUvt { vertices, .. } => {
+                let vertices: Vec<_> = vertices
+                    .iter()
+                    .map(|v| PosUvVertex::new(v.x, v.y, v.u, v.v, v.t))
+                    .collect();
+                vertex_buffer
+                    .add(&vertices)
+                    .expect("Mesh vertex buffer was too large!")
+            }
         };
 
         index_buffer
@@ -121,6 +130,21 @@ impl PendingDraw {
                 gradient,
             } => PendingDrawType::gradient(gradient, shape_id, draw_id),
             TessDrawType::Bitmap(bitmap) => PendingDrawType::bitmap(bitmap, source, backend)?,
+            TessDrawType::BitmapUvt {
+                bitmap_id,
+                is_smoothed,
+                is_repeating,
+                ..
+            } => PendingDrawType::bitmap(
+                Bitmap {
+                    matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    bitmap_id,
+                    is_smoothed,
+                    is_repeating,
+                },
+                source,
+                backend,
+            )?,
         };
         Some(PendingDraw {
             draw_type,

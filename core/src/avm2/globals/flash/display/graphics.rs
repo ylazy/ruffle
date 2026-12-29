@@ -21,7 +21,7 @@ use crate::drawing::Drawing;
 use crate::string::{AvmString, WStr};
 use either::Either;
 use ruffle_macros::Avm2Enum;
-use ruffle_render::shape_utils::{DrawCommand, FillRule, GradientType};
+use ruffle_render::shape_utils::{DrawCommand, FillRule, GradientType, TriangleVertex};
 use std::f64::consts::FRAC_1_SQRT_2;
 use swf::{
     Color, FillStyle, Fixed8, Gradient, GradientInterpolation, GradientRecord, GradientSpread,
@@ -1080,19 +1080,12 @@ pub fn draw_triangles<'gc>(
 
         // FIXME Triangles should be drawn using non-zero winding rule.
         //   When fixed, update output.expected.png of avm2/graphics_draw_triangles.
-        avm2_stub_method!(
-            activation,
-            "flash.display.Graphics",
-            "drawTriangles",
-            "winding behavior"
-        );
-
-        if uvt_data.is_some() {
+        if uvt_data.is_none() || !drawing.has_bitmap_fill() {
             avm2_stub_method!(
                 activation,
                 "flash.display.Graphics",
                 "drawTriangles",
-                "with uvt data"
+                "winding behavior"
             );
         }
 
@@ -1214,6 +1207,13 @@ impl TriangleData {
         }
     }
 
+    fn num_vertices(&self) -> usize {
+        match self {
+            Self::Indexed { vertices, .. } => vertices.len(),
+            Self::Sequential { triangles } => triangles.len() * 3,
+        }
+    }
+
     fn iter_triangles(&self) -> impl Iterator<Item = [Point<Twips>; 3]> + '_ {
         match self {
             Self::Indexed { vertices, indices } => {
@@ -1268,17 +1268,118 @@ impl TriangleCulling {
     }
 }
 
+fn parse_uvt_data<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    uvt_data: &Object<'gc>,
+    num_vertices: usize,
+) -> Result<Vec<(f32, f32, f32)>, Error<'gc>> {
+    fn sanitize(val: f64) -> f32 {
+        let f = val as f32;
+        if f.is_finite() { f } else { 0.0 }
+    }
+
+    let uvt_storage = uvt_data
+        .as_vector_storage()
+        .expect("uvtData is not a Vector");
+    let slice = uvt_storage.storage();
+
+    if slice.len() == num_vertices * 2 {
+        let mut out = Vec::with_capacity(num_vertices);
+        for chunk in slice.as_chunks::<2>().0 {
+            out.push((
+                sanitize(chunk[0].as_f64()),
+                sanitize(chunk[1].as_f64()),
+                1.0,
+            ));
+        }
+        Ok(out)
+    } else if slice.len() == num_vertices * 3 {
+        let mut out = Vec::with_capacity(num_vertices);
+        for chunk in slice.as_chunks::<3>().0 {
+            out.push((
+                sanitize(chunk[0].as_f64()),
+                sanitize(chunk[1].as_f64()),
+                sanitize(chunk[2].as_f64()),
+            ));
+        }
+        Ok(out)
+    } else {
+        Err(make_error_2004(activation, Error2004Type::ArgumentError))
+    }
+}
+
 fn draw_triangles_internal<'gc>(
     activation: &mut Activation<'_, 'gc>,
     drawing: &mut Drawing,
     vertices: &Object<'gc>,
     indices: Option<&Object<'gc>>,
-    _uvt_data: Option<&Object<'gc>>,
+    uvt_data: Option<&Object<'gc>>,
     culling: TriangleCulling,
 ) -> Result<(), Error<'gc>> {
     let Some(data) = TriangleData::new(activation, vertices, indices)? else {
         return Ok(());
     };
+
+    let parsed_uvt = if let Some(uvt_data) = uvt_data {
+        Some(parse_uvt_data(activation, uvt_data, data.num_vertices())?)
+    } else {
+        None
+    };
+
+    if let Some(uvts) = parsed_uvt
+        && drawing.has_bitmap_fill()
+    {
+        match data {
+            TriangleData::Indexed { vertices, indices } => {
+                let mut tri_indices = Vec::with_capacity(indices.len() * 3);
+                for [i0, i1, i2] in indices.iter().copied() {
+                    let tri = [
+                        vertices[i0 as usize],
+                        vertices[i1 as usize],
+                        vertices[i2 as usize],
+                    ];
+                    if !culling.cull(tri) {
+                        tri_indices.push(i0);
+                        tri_indices.push(i1);
+                        tri_indices.push(i2);
+                    }
+                }
+                if !tri_indices.is_empty() {
+                    let tri_vertices: Vec<TriangleVertex> = vertices
+                        .iter()
+                        .zip(uvts)
+                        .map(|(&point, (u, v, t))| TriangleVertex { point, u, v, t })
+                        .collect();
+                    drawing.draw_bitmap_triangles(tri_vertices, tri_indices);
+                }
+            }
+            TriangleData::Sequential { triangles } => {
+                let mut tri_vertices = Vec::with_capacity(triangles.len() * 3);
+                let mut tri_indices = Vec::with_capacity(triangles.len() * 3);
+                for (tri_idx, tri) in triangles.iter().copied().enumerate() {
+                    if culling.cull(tri) {
+                        continue;
+                    }
+                    let base_uvt = tri_idx * 3;
+                    let base_out = tri_vertices.len() as u32;
+                    for k in 0..3 {
+                        let (u, v, t) = uvts[base_uvt + k];
+                        tri_vertices.push(TriangleVertex {
+                            point: tri[k],
+                            u,
+                            v,
+                            t,
+                        });
+                        tri_indices.push(base_out + k as u32);
+                    }
+                }
+                if !tri_indices.is_empty() {
+                    drawing.draw_bitmap_triangles(tri_vertices, tri_indices);
+                }
+            }
+        }
+        return Ok(());
+    }
 
     for [a, b, c] in data.iter_triangles().filter(|&tri| !culling.cull(tri)) {
         drawing.draw_command(DrawCommand::MoveTo(a));
@@ -1629,19 +1730,12 @@ fn handle_graphics_triangle_path<'gc>(
 
     if let Some(vertices) = vertices {
         // FIXME Triangles should be drawn using non-zero winding rule.
-        avm2_stub_method!(
-            activation,
-            "flash.display.Graphics",
-            "drawGraphicsData",
-            "GraphicsTrianglePath winding behavior"
-        );
-
-        if uvt_data.is_some() {
+        if uvt_data.is_none() || !drawing.has_bitmap_fill() {
             avm2_stub_method!(
                 activation,
                 "flash.display.Graphics",
                 "drawGraphicsData",
-                "GraphicsTrianglePath with uvt data"
+                "GraphicsTrianglePath winding behavior"
             );
         }
 

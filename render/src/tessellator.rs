@@ -75,6 +75,47 @@ impl ShapeTessellator {
                     ruffle_path_to_lyon_path(commands, *is_closed),
                     true,
                 ),
+                DrawPath::BitmapTriangles {
+                    bitmap_id,
+                    is_smoothed,
+                    is_repeating,
+                    vertices,
+                    indices,
+                } => {
+                    self.flush_draw(DrawType::Color);
+                    self.is_stroke = false;
+
+                    if vertices.is_empty()
+                        || indices.len() < 3
+                        || bitmap_source.bitmap_size(*bitmap_id).is_none()
+                    {
+                        continue;
+                    }
+
+                    let uv_vertices: Vec<UvVertex> = vertices
+                        .iter()
+                        .map(|v| UvVertex {
+                            x: v.point.x.to_pixels() as f32,
+                            y: v.point.y.to_pixels() as f32,
+                            u: v.u * v.t,
+                            v: v.v * v.t,
+                            t: v.t,
+                        })
+                        .collect();
+
+                    self.mesh.push(Draw {
+                        draw_type: DrawType::BitmapUvt {
+                            bitmap_id: *bitmap_id,
+                            is_smoothed: *is_smoothed,
+                            is_repeating: *is_repeating,
+                            vertices: uv_vertices,
+                        },
+                        vertices: Vec::new(),
+                        mask_index_count: indices.len() as u32,
+                        indices: indices.clone(),
+                    });
+                    continue;
+                }
             };
 
             let (draw, color, needs_flush) = match fill_style {
@@ -226,6 +267,7 @@ impl ShapeTessellator {
                         &mut buffers_builder,
                     )
                 }
+                DrawPath::BitmapTriangles { .. } => unreachable!(),
             };
             match result {
                 Ok(_) => {
@@ -296,6 +338,12 @@ pub enum DrawType {
         gradient: usize,
     },
     Bitmap(Bitmap),
+    BitmapUvt {
+        bitmap_id: u16,
+        is_smoothed: bool,
+        is_repeating: bool,
+        vertices: Vec<UvVertex>,
+    },
 }
 
 impl DrawType {
@@ -303,9 +351,18 @@ impl DrawType {
         match self {
             Self::Color => "Color",
             Self::Gradient { .. } => "Gradient",
-            Self::Bitmap { .. } => "Bitmap",
+            Self::Bitmap { .. } | Self::BitmapUvt { .. } => "Bitmap",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UvVertex {
+    pub x: f32,
+    pub y: f32,
+    pub u: f32,
+    pub v: f32,
+    pub t: f32,
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]

@@ -79,8 +79,10 @@ pub enum Error {
 const COLOR_VERTEX_GLSL: &str = include_str!("../shaders/color.vert");
 const COLOR_FRAGMENT_GLSL: &str = include_str!("../shaders/color.frag");
 const TEXTURE_VERTEX_GLSL: &str = include_str!("../shaders/texture.vert");
+const TEXTURE_UVT_VERTEX_GLSL: &str = include_str!("../shaders/texture_uvt.vert");
 const GRADIENT_FRAGMENT_GLSL: &str = include_str!("../shaders/gradient.frag");
 const BITMAP_FRAGMENT_GLSL: &str = include_str!("../shaders/bitmap.frag");
+const BITMAP_UVT_FRAGMENT_GLSL: &str = include_str!("../shaders/bitmap_uvt.frag");
 const NUM_VERTEX_ATTRIBUTES: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +98,13 @@ enum MaskState {
 struct Vertex {
     position: [f32; 2],
     color: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct UvVertex {
+    position: [f32; 2],
+    uv: [f32; 3],
 }
 
 impl From<TessVertex> for Vertex {
@@ -128,6 +137,7 @@ pub struct WebGlRenderBackend {
 
     color_program: ShaderProgram,
     bitmap_program: ShaderProgram,
+    bitmap_uvt_program: ShaderProgram,
     gradient_program: ShaderProgram,
 
     shape_tessellator: ShapeTessellator,
@@ -272,13 +282,19 @@ impl WebGlRenderBackend {
 
         let color_vertex = Self::compile_shader(&gl, Gl::VERTEX_SHADER, COLOR_VERTEX_GLSL)?;
         let texture_vertex = Self::compile_shader(&gl, Gl::VERTEX_SHADER, TEXTURE_VERTEX_GLSL)?;
+        let texture_uvt_vertex =
+            Self::compile_shader(&gl, Gl::VERTEX_SHADER, TEXTURE_UVT_VERTEX_GLSL)?;
         let color_fragment = Self::compile_shader(&gl, Gl::FRAGMENT_SHADER, COLOR_FRAGMENT_GLSL)?;
         let bitmap_fragment = Self::compile_shader(&gl, Gl::FRAGMENT_SHADER, BITMAP_FRAGMENT_GLSL)?;
+        let bitmap_uvt_fragment =
+            Self::compile_shader(&gl, Gl::FRAGMENT_SHADER, BITMAP_UVT_FRAGMENT_GLSL)?;
         let gradient_fragment =
             Self::compile_shader(&gl, Gl::FRAGMENT_SHADER, GRADIENT_FRAGMENT_GLSL)?;
 
         let color_program = ShaderProgram::new(&gl, &color_vertex, &color_fragment)?;
         let bitmap_program = ShaderProgram::new(&gl, &texture_vertex, &bitmap_fragment)?;
+        let bitmap_uvt_program =
+            ShaderProgram::new(&gl, &texture_uvt_vertex, &bitmap_uvt_fragment)?;
         let gradient_program = ShaderProgram::new(&gl, &texture_vertex, &gradient_fragment)?;
 
         gl.enable(Gl::BLEND);
@@ -297,6 +313,7 @@ impl WebGlRenderBackend {
             color_program,
             gradient_program,
             bitmap_program,
+            bitmap_uvt_program,
 
             shape_tessellator: ShapeTessellator::new(),
 
@@ -586,12 +603,28 @@ impl WebGlRenderBackend {
             let vertex_buffer = self.gl.create_buffer().ok_or(Error::UnableToCreateBuffer)?;
             self.gl.bind_buffer(Gl::ARRAY_BUFFER, Some(&vertex_buffer));
 
-            let vertices: Vec<_> = draw.vertices.into_iter().map(Vertex::from).collect();
-            self.gl.buffer_data_with_u8_array(
-                Gl::ARRAY_BUFFER,
-                bytemuck::cast_slice(&vertices),
-                Gl::STATIC_DRAW,
-            );
+            let is_uvt = matches!(draw.draw_type, TessDrawType::BitmapUvt { .. });
+            if let TessDrawType::BitmapUvt { vertices, .. } = &draw.draw_type {
+                let uv_vertices: Vec<UvVertex> = vertices
+                    .iter()
+                    .map(|v| UvVertex {
+                        position: [v.x, v.y],
+                        uv: [v.u, v.v, v.t],
+                    })
+                    .collect();
+                self.gl.buffer_data_with_u8_array(
+                    Gl::ARRAY_BUFFER,
+                    bytemuck::cast_slice(&uv_vertices),
+                    Gl::STATIC_DRAW,
+                );
+            } else {
+                let vertices: Vec<_> = draw.vertices.into_iter().map(Vertex::from).collect();
+                self.gl.buffer_data_with_u8_array(
+                    Gl::ARRAY_BUFFER,
+                    bytemuck::cast_slice(&vertices),
+                    Gl::STATIC_DRAW,
+                );
+            }
 
             let index_buffer = self.gl.create_buffer().ok_or(Error::UnableToCreateBuffer)?;
             self.gl
@@ -606,19 +639,21 @@ impl WebGlRenderBackend {
                 TessDrawType::Color => &self.color_program,
                 TessDrawType::Gradient { .. } => &self.gradient_program,
                 TessDrawType::Bitmap(_) => &self.bitmap_program,
+                TessDrawType::BitmapUvt { .. } => &self.bitmap_uvt_program,
             };
 
             // Unfortunately it doesn't seem to be possible to ensure that vertex attributes will be in
             // a guaranteed position between shaders in WebGL1 (no layout qualifiers in GLSL in OpenGL ES 1.0).
             // Attributes can change between shaders, even if the vertex layout is otherwise "the same".
             // This varies between platforms based on what the GLSL compiler decides to do.
+            let stride = if is_uvt { 20 } else { 12 };
             if program.vertex_position_location != 0xffff_ffff {
                 self.gl.vertex_attrib_pointer_with_i32(
                     program.vertex_position_location,
                     2,
                     Gl::FLOAT,
                     false,
-                    12,
+                    stride,
                     0,
                 );
                 self.gl
@@ -636,6 +671,19 @@ impl WebGlRenderBackend {
                 );
                 self.gl
                     .enable_vertex_attrib_array(program.vertex_color_location);
+            }
+
+            if program.vertex_uv_location != 0xffff_ffff {
+                self.gl.vertex_attrib_pointer_with_i32(
+                    program.vertex_uv_location,
+                    3,
+                    Gl::FLOAT,
+                    false,
+                    20,
+                    8,
+                );
+                self.gl
+                    .enable_vertex_attrib_array(program.vertex_uv_location);
             }
 
             let num_vertex_attributes = program.num_vertex_attributes;
@@ -678,6 +726,30 @@ impl WebGlRenderBackend {
                         handle: bitmap_source.bitmap_handle(bitmap.bitmap_id, self),
                         is_smoothed: bitmap.is_smoothed,
                         is_repeating: bitmap.is_repeating,
+                    }),
+                    vao,
+                    vertex_buffer: Buffer {
+                        gl: self.gl.clone(),
+                        buffer: vertex_buffer,
+                    },
+                    index_buffer: Buffer {
+                        gl: self.gl.clone(),
+                        buffer: index_buffer,
+                    },
+                    num_indices,
+                    num_mask_indices,
+                },
+                TessDrawType::BitmapUvt {
+                    bitmap_id,
+                    is_smoothed,
+                    is_repeating,
+                    ..
+                } => Draw {
+                    draw_type: DrawType::BitmapUvt(BitmapDraw {
+                        matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                        handle: bitmap_source.bitmap_handle(bitmap_id, self),
+                        is_smoothed,
+                        is_repeating,
                     }),
                     vao,
                     vertex_buffer: Buffer {
@@ -1406,6 +1478,7 @@ impl CommandHandler for WebGlRenderBackend {
                 DrawType::Color => &self.color_program,
                 DrawType::Gradient(_) => &self.gradient_program,
                 DrawType::Bitmap { .. } => &self.bitmap_program,
+                DrawType::BitmapUvt { .. } => &self.bitmap_uvt_program,
             };
 
             // Set common render state, while minimizing unnecessary state changes.
@@ -1467,7 +1540,7 @@ impl CommandHandler for WebGlRenderBackend {
                         (gradient.interpolation == swf::GradientInterpolation::LinearRgb) as i32,
                     );
                 }
-                DrawType::Bitmap(bitmap) => {
+                DrawType::Bitmap(bitmap) | DrawType::BitmapUvt(bitmap) => {
                     let texture = match &bitmap.handle {
                         Some(handle) => &as_registry_data(handle).texture,
                         None => {
@@ -1476,11 +1549,13 @@ impl CommandHandler for WebGlRenderBackend {
                         }
                     };
 
-                    program.uniform_matrix3fv(
-                        &self.gl,
-                        ShaderUniform::TextureMatrix,
-                        &bitmap.matrix,
-                    );
+                    if matches!(&draw.draw_type, DrawType::Bitmap(_)) {
+                        program.uniform_matrix3fv(
+                            &self.gl,
+                            ShaderUniform::TextureMatrix,
+                            &bitmap.matrix,
+                        );
+                    }
 
                     // Bind texture.
                     self.gl.active_texture(Gl::TEXTURE0);
@@ -1704,6 +1779,7 @@ enum DrawType {
     Color,
     Gradient(Box<Gradient>),
     Bitmap(BitmapDraw),
+    BitmapUvt(BitmapDraw),
 }
 
 struct MsaaBuffers {
@@ -1722,6 +1798,7 @@ struct ShaderProgram {
     uniforms: [Option<WebGlUniformLocation>; NUM_UNIFORMS],
     vertex_position_location: u32,
     vertex_color_location: u32,
+    vertex_uv_location: u32,
     num_vertex_attributes: u32,
 }
 
@@ -1789,11 +1866,16 @@ impl ShaderProgram {
 
         let vertex_position_location = gl.get_attrib_location(&program, "position") as u32;
         let vertex_color_location = gl.get_attrib_location(&program, "color") as u32;
+        let vertex_uv_location = gl.get_attrib_location(&program, "uv") as u32;
         let num_vertex_attributes = if vertex_position_location != 0xffff_ffff {
             1
         } else {
             0
         } + if vertex_color_location != 0xffff_ffff {
+            1
+        } else {
+            0
+        } + if vertex_uv_location != 0xffff_ffff {
             1
         } else {
             0
@@ -1804,6 +1886,7 @@ impl ShaderProgram {
             uniforms,
             vertex_position_location,
             vertex_color_location,
+            vertex_uv_location,
             num_vertex_attributes,
         })
     }

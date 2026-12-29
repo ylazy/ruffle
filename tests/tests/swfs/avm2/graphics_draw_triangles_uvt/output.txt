@@ -1,0 +1,10 @@
+1_swapped_u: TL=00FF00 TR=FF0000 BL=FFFF00 BR=0000FF
+2_seq_crop: center=FFFF00
+3_persp_uvt: y20=FF0000 y28=0000FF
+4_path_flip_v: TL=0000FF BL=FF0000
+5_bounds: 0,0,32,32
+err_uvt_empty: ERR 2004
+err_uvt_short: ERR 2004
+err_uvt_bad_len: ERR 2004
+ok_empty_verts_with_uvt: OK
+6_hit: in=true out=false
