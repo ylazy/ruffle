@@ -1,0 +1,8 @@
+int.MAX_VALUE + 1: removed=[1,2,3,4] remaining=[]
+uint.MAX_VALUE: removed=[1,2,3,4] remaining=[]
+Infinity: removed=[1,2,3,4] remaining=[]
+-Infinity: removed=[] remaining=[1,2,3,4]
+NaN: removed=[] remaining=[1,2,3,4]
+-1: removed=[] remaining=[1,2,3,4]
+2.9: removed=[1,2] remaining=[3,4]
+undefined: removed=[] remaining=[1,2,3,4]

@@ -651,11 +651,17 @@ pub fn splice<'gc>(
     let array_length = array_object.storage().length();
 
     let actual_start = resolve_index(activation, start, array_length)?;
-    let delete_count = args
-        .get_optional(1)
-        .unwrap_or_else(|| Value::from_usize_lossy(array_length))
-        .coerce_to_i32(activation)?
-        .max(0);
+    let delete_count = match args.get_optional(1) {
+        Some(value) => {
+            let count = value.coerce_to_number(activation)?;
+            if count > 0.0 {
+                count.trunc().min((array_length - actual_start) as f64) as usize
+            } else {
+                0
+            }
+        }
+        None => array_length - actual_start,
+    };
 
     let args_slice: &[Value<'gc>] = if args.len() > 2 {
         &args.get_slice_from(2..).to_slice()
@@ -671,11 +677,10 @@ pub fn splice<'gc>(
         array_object.storage_mut(activation.gc()).set(i, resolved);
     }
 
-    let ret = array_object.storage_mut(activation.gc()).splice(
-        actual_start,
-        delete_count as usize,
-        args_slice,
-    );
+    let ret =
+        array_object
+            .storage_mut(activation.gc())
+            .splice(actual_start, delete_count, args_slice);
 
     Ok(build_array(activation, ret))
 }
