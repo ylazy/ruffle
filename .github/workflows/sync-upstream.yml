@@ -1,0 +1,84 @@
+name: Sync Upstream Ruffle
+
+on:
+  schedule:
+    # Run daily at 02:00 UTC (09:00 UTC+7)
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    if: github.repository != 'ruffle-rs/ruffle'
+    steps:
+      - name: Checkout master branch
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          token: ${{ github.token }}
+
+      - name: Fast-forward master from upstream ruffle-rs/ruffle
+        id: sync
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/ruffle-rs/ruffle.git
+          git fetch --no-tags upstream master:refs/remotes/upstream/master
+          git fetch --no-tags origin thinkapi:refs/remotes/origin/thinkapi
+
+          BEFORE="$(git rev-parse HEAD)"
+          UPSTREAM="$(git rev-parse refs/remotes/upstream/master)"
+
+          if [ "$BEFORE" != "$UPSTREAM" ]; then
+            echo "Fast-forwarding master: ${BEFORE:0:9} -> ${UPSTREAM:0:9}"
+            git merge --ff-only refs/remotes/upstream/master
+            git push origin HEAD:master
+            echo "master_updated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "master is already up to date with upstream/master (${BEFORE:0:9})."
+            echo "master_updated=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          AHEAD="$(git rev-list --count refs/remotes/origin/thinkapi..HEAD)"
+          echo "commits_ahead=$AHEAD" >> "$GITHUB_OUTPUT"
+          echo "Commits in master not yet in thinkapi: $AHEAD"
+
+      - name: Open or verify sync pull request into thinkapi
+        if: steps.sync.outputs.commits_ahead != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMITS_AHEAD: ${{ steps.sync.outputs.commits_ahead }}
+        run: |
+          set -euo pipefail
+          EXISTING_PR="$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --base thinkapi \
+            --head master \
+            --state open \
+            --json number \
+            --jq '.[0].number // ""')"
+
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Sync pull request #$EXISTING_PR is already open and automatically updated."
+            exit 0
+          fi
+
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base thinkapi \
+            --head master \
+            --title "chore(sync): merge upstream ruffle-rs/ruffle:master" \
+            --body "Automated sync from \`ruffle-rs/ruffle:master\`.
+
+          - **New commits to integrate:** ${COMMITS_AHEAD}
+          - **Compare:** https://github.com/${GITHUB_REPOSITORY}/compare/thinkapi...master
+
+          Review conflicts (if any) and merge this PR into \`thinkapi\` to pull in upstream updates while keeping \`master\` as a clean mirror."
