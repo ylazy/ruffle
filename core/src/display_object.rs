@@ -1086,6 +1086,16 @@ pub fn render_base<'gc>(
                 player_runtime: context.player_runtime,
             };
             this.render_self(&mut offscreen_context);
+            // Wrap cached contents in a Layer blend so child Alpha/Erase blend modes
+            // composite against this container instead of being dropped (LayerRef::None).
+            if matches!(blend_mode, ExtendedBlendMode::Layer) {
+                let inner = std::mem::take(&mut offscreen_context.commands);
+                if !inner.is_empty() {
+                    offscreen_context
+                        .commands
+                        .blend(inner, RenderBlendMode::Builtin(swf::BlendMode::Layer));
+                }
+            }
             offscreen_context.cache_draws.push(BitmapCacheEntry {
                 handle: cache_info.bitmap.handle.clone(),
                 commands: offscreen_context.commands,
