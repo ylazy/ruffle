@@ -11,13 +11,13 @@ use crate::surface::target::{CommandTarget, PoolOrArcTexture};
 use crate::{Descriptors, PosUvVertex, as_texture};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
-use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
+use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::lines::{emulate_line, emulate_line_rect};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use std::mem;
-use swf::{BlendMode, Color, ColorTransform, Twips};
+use swf::{BlendMode, Color, ColorTransform, Fixed8, Twips};
 use wgpu::Backend;
 use wgpu_profiler::Scope;
 
@@ -219,6 +219,17 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.nearest_layer
         };
         let blend_type = BlendType::from(blend_mode);
+        let commands = if matches!(
+            blend_type,
+            BlendType::Complex(crate::blend::ComplexBlend::Alpha)
+        ) {
+            if matches!(self.nearest_layer, LayerRef::None) {
+                return;
+            }
+            build_alpha_blend_commands(commands)
+        } else {
+            commands
+        };
         let clear_color = blend_type.default_color();
         let target = surface.draw_commands(
             RenderTargetMode::FreshWithColor(clear_color),
@@ -628,5 +639,187 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 draw_offsets,
             },
         );
+    }
+}
+
+/// Builds a two-pass command list for `BlendMode::Alpha` so `alpha.wgsl` can distinguish
+/// uncovered pixels (which must leave the layer unchanged) from pixels drawn with alpha 0
+/// (which must clear the layer to transparent).
+///
+/// - Pass 1 draws coverage as opaque white (`rgb = 1, a = 1`). Bitmaps emit a full white rect
+///   so transparent bitmap pixels still count as covered.
+/// - Pass 2 draws the original alpha as black (`rgb = 0, a = orig_alpha`), leaving `1 - alpha`
+///   in the color channels for every covered pixel while preserving `a > 0`.
+///
+/// Uncovered pixels remain `(0, 0, 0, 0)`. This linear encoding stays exact under MSAA resolve.
+fn build_alpha_blend_commands(commands: CommandList) -> CommandList {
+    let mut out = CommandList::new();
+    append_alpha_pass(&mut out, &commands, true, false);
+    append_alpha_pass(&mut out, &commands, false, false);
+    out
+}
+
+fn append_alpha_pass(
+    out: &mut CommandList,
+    commands: &CommandList,
+    coverage_pass: bool,
+    in_nested_layer: bool,
+) {
+    const OPAQUE_WHITE: Color = Color {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+    const WHITE_OPAQUE_TRANSFORM: ColorTransform = ColorTransform {
+        r_multiply: Fixed8::ZERO,
+        g_multiply: Fixed8::ZERO,
+        b_multiply: Fixed8::ZERO,
+        a_multiply: Fixed8::ZERO,
+        r_add: 255,
+        g_add: 255,
+        b_add: 255,
+        a_add: 255,
+    };
+
+    for cmd in &commands.commands {
+        match cmd {
+            Command::RenderBitmap {
+                bitmap,
+                transform,
+                smoothing,
+                pixel_snapping,
+                region,
+            } => {
+                if coverage_pass {
+                    let mut matrix = transform.matrix;
+                    pixel_snapping.apply(&mut matrix);
+                    matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
+                    out.draw_rect(OPAQUE_WHITE, matrix);
+                } else {
+                    let mut t = transform.clone();
+                    t.color_transform = black_with_alpha(t.color_transform);
+                    out.render_bitmap(bitmap.clone(), t, *smoothing, *pixel_snapping, *region);
+                }
+            }
+            Command::RenderStage3D { bitmap, transform } => {
+                if coverage_pass {
+                    out.draw_rect(OPAQUE_WHITE, transform.matrix);
+                } else {
+                    let mut t = transform.clone();
+                    t.color_transform = black_with_alpha(t.color_transform);
+                    out.render_stage3d(bitmap.clone(), t);
+                }
+            }
+            Command::RenderShape { shape, transform } => {
+                let mut t = transform.clone();
+                t.color_transform = if coverage_pass {
+                    WHITE_OPAQUE_TRANSFORM
+                } else {
+                    black_with_alpha(t.color_transform)
+                };
+                out.render_shape(shape.clone(), t);
+            }
+            Command::DrawRect { color, matrix } => {
+                let c = if coverage_pass {
+                    OPAQUE_WHITE
+                } else {
+                    Color {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: color.a,
+                    }
+                };
+                out.draw_rect(c, *matrix);
+            }
+            Command::DrawLine { color, matrix } => {
+                let c = if coverage_pass {
+                    OPAQUE_WHITE
+                } else {
+                    Color {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: color.a,
+                    }
+                };
+                out.draw_line(c, *matrix);
+            }
+            Command::DrawLineRect { color, matrix } => {
+                let c = if coverage_pass {
+                    OPAQUE_WHITE
+                } else {
+                    Color {
+                        r: 0,
+                        g: 0,
+                        b: 0,
+                        a: color.a,
+                    }
+                };
+                out.draw_line_rect(c, *matrix);
+            }
+            Command::PushMask => out.push_mask(),
+            Command::ActivateMask => out.activate_mask(),
+            Command::DeactivateMask => out.deactivate_mask(),
+            Command::PopMask => out.pop_mask(),
+            Command::RenderAlphaMask {
+                maskee_commands,
+                mask_commands,
+            } => {
+                let mut rewritten_maskee = CommandList::new();
+                append_alpha_pass(
+                    &mut rewritten_maskee,
+                    maskee_commands,
+                    coverage_pass,
+                    in_nested_layer,
+                );
+                out.render_alpha_mask(rewritten_maskee, mask_commands.clone());
+            }
+            Command::Blend(sub_commands, blend_mode) => {
+                if coverage_pass {
+                    match blend_mode {
+                        RenderBlendMode::Builtin(BlendMode::Alpha | BlendMode::Erase) => {}
+                        _ => {
+                            let mut rewritten = CommandList::new();
+                            append_alpha_pass(&mut rewritten, sub_commands, true, true);
+                            out.blend(rewritten, RenderBlendMode::Builtin(BlendMode::Normal));
+                        }
+                    }
+                } else {
+                    match blend_mode {
+                        RenderBlendMode::Builtin(BlendMode::Layer) => {
+                            let mut rewritten = CommandList::new();
+                            append_alpha_pass(&mut rewritten, sub_commands, false, true);
+                            out.blend(rewritten, RenderBlendMode::Builtin(BlendMode::Layer));
+                        }
+                        RenderBlendMode::Builtin(BlendMode::Erase | BlendMode::Alpha)
+                            if in_nested_layer =>
+                        {
+                            out.blend(sub_commands.clone(), blend_mode.clone());
+                        }
+                        RenderBlendMode::Builtin(BlendMode::Erase | BlendMode::Alpha) => {}
+                        _ => {
+                            let mut rewritten = CommandList::new();
+                            append_alpha_pass(&mut rewritten, sub_commands, false, in_nested_layer);
+                            out.blend(rewritten, RenderBlendMode::Builtin(BlendMode::Normal));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn black_with_alpha(orig: ColorTransform) -> ColorTransform {
+    ColorTransform {
+        r_multiply: Fixed8::ZERO,
+        g_multiply: Fixed8::ZERO,
+        b_multiply: Fixed8::ZERO,
+        a_multiply: orig.a_multiply,
+        r_add: 0,
+        g_add: 0,
+        b_add: 0,
+        a_add: orig.a_add,
     }
 }

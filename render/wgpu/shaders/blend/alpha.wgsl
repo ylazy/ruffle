@@ -24,7 +24,10 @@ fn main_fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     var src: vec4<f32> = textureSample(current_texture, texture_sampler, in.uv);
 
     if (src.a > 0.0) {
-        return vec4<f32>(dst.rgb * src.a, src.a * dst.a);
+        // current_texture stores coverage in `src.a` (> 0.0 if any geometry/bitmap covered this pixel)
+        // and the removed alpha amount (1.0 - alpha) in `src.r` so drawn alpha=0 pixels still clear dst.
+        let alpha = 1.0 - src.r;
+        return vec4<f32>(dst.rgb * alpha, alpha * dst.a);
     } else {
         if (true) {
             // This needs to be in a branch because... reasons. Bug in naga.
