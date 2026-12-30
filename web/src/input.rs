@@ -329,3 +329,34 @@ pub fn web_to_ruffle_text_control(
         }
     }
 }
+
+/// Returns whether a web `keydown` event's character should be forwarded as
+/// `PlayerEvent::TextInput`.
+///
+/// Shortcut combinations using Ctrl (without AltGr) or Meta/Command (such as
+/// Ctrl+K, Ctrl+P, or Cmd+K) report single-character `KeyboardEvent.key` values
+/// in browsers, but must not insert text into focused `TextField`s. Windows
+/// AltGr sets both `ctrlKey` and `altKey`, so allowing `ctrl_key && alt_key`
+/// preserves AltGr character entry on European keyboard layouts.
+pub fn should_emit_text_input(ctrl_key: bool, alt_key: bool, meta_key: bool) -> bool {
+    !meta_key && !(ctrl_key && !alt_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_emit_text_input;
+
+    #[test]
+    fn text_input_modifier_filtering() {
+        // Plain typing and Shift-modified typing emit TextInput.
+        assert!(should_emit_text_input(false, false, false));
+        // macOS Option-key characters (alt only) and Windows AltGr (ctrl+alt) emit TextInput.
+        assert!(should_emit_text_input(false, true, false));
+        assert!(should_emit_text_input(true, true, false));
+        // Ctrl shortcuts (e.g. Ctrl+K) and Meta/Cmd shortcuts (e.g. Cmd+K) must not emit TextInput.
+        assert!(!should_emit_text_input(true, false, false));
+        assert!(!should_emit_text_input(false, false, true));
+        assert!(!should_emit_text_input(true, false, true));
+        assert!(!should_emit_text_input(true, true, true));
+    }
+}
