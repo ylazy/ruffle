@@ -206,11 +206,6 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         blend_mode: RenderBlendMode,
         color_transform: ColorTransform,
     ) {
-        let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
-            LayerRef::Current
-        } else {
-            self.nearest_layer
-        };
         let blend_type = BlendType::from(blend_mode);
         // Only the blends that draw the group's texture as a bitmap can
         // apply its color transform as they do. For the others, the group
@@ -239,9 +234,6 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             blend_type,
             BlendType::Complex(crate::blend::ComplexBlend::Alpha)
         ) {
-            if matches!(self.nearest_layer, LayerRef::None) {
-                return;
-            }
             build_alpha_blend_commands(commands)
         } else {
             commands
@@ -792,14 +784,18 @@ fn append_alpha_pass(
                 );
                 out.render_alpha_mask(rewritten_maskee, mask_commands.clone());
             }
-            Command::Blend(sub_commands, blend_mode) => {
+            Command::Blend(sub_commands, blend_mode, color_transform) => {
                 if coverage_pass {
                     match blend_mode {
                         RenderBlendMode::Builtin(BlendMode::Alpha | BlendMode::Erase) => {}
                         _ => {
                             let mut rewritten = CommandList::new();
                             append_alpha_pass(&mut rewritten, sub_commands, true, true);
-                            out.blend(rewritten, RenderBlendMode::Builtin(BlendMode::Normal));
+                            out.blend(
+                                rewritten,
+                                RenderBlendMode::Builtin(BlendMode::Normal),
+                                ColorTransform::IDENTITY,
+                            );
                         }
                     }
                 } else {
@@ -807,18 +803,30 @@ fn append_alpha_pass(
                         RenderBlendMode::Builtin(BlendMode::Layer) => {
                             let mut rewritten = CommandList::new();
                             append_alpha_pass(&mut rewritten, sub_commands, false, true);
-                            out.blend(rewritten, RenderBlendMode::Builtin(BlendMode::Layer));
+                            out.blend(
+                                rewritten,
+                                RenderBlendMode::Builtin(BlendMode::Layer),
+                                black_with_alpha(*color_transform),
+                            );
                         }
                         RenderBlendMode::Builtin(BlendMode::Erase | BlendMode::Alpha)
                             if in_nested_layer =>
                         {
-                            out.blend(sub_commands.clone(), blend_mode.clone());
+                            out.blend(
+                                sub_commands.clone(),
+                                blend_mode.clone(),
+                                black_with_alpha(*color_transform),
+                            );
                         }
                         RenderBlendMode::Builtin(BlendMode::Erase | BlendMode::Alpha) => {}
                         _ => {
                             let mut rewritten = CommandList::new();
                             append_alpha_pass(&mut rewritten, sub_commands, false, in_nested_layer);
-                            out.blend(rewritten, RenderBlendMode::Builtin(BlendMode::Normal));
+                            out.blend(
+                                rewritten,
+                                RenderBlendMode::Builtin(BlendMode::Normal),
+                                black_with_alpha(*color_transform),
+                            );
                         }
                     }
                 }
