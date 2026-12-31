@@ -209,6 +209,9 @@ pub struct EditTextData<'gc> {
     /// See <https://docs.ruffle.rs/en_US/FlashPlatform/reference/actionscript/3/flash/text/engine/package-detail.html>
     /// See <https://docs.ruffle.rs/en_US/as3/dev/WS9dd7ed846a005b294b857bfa122bd808ea6-8000.html>
     is_fte: Cell<bool>,
+
+    /// Forces justifying the single/final line (used by FTE fallback `EditText`s).
+    always_justify: Cell<bool>,
 }
 
 impl EditTextData<'_> {
@@ -358,6 +361,7 @@ impl<'gc> EditText<'gc> {
                 max_chars: Cell::new(swf_tag.max_length().unwrap_or_default() as i32),
                 mouse_wheel_enabled: Cell::new(true),
                 is_fte: Cell::new(false),
+                always_justify: Cell::new(false),
                 restrict: RefCell::new(EditTextRestrict::allow_all()),
                 last_click: Cell::new(None),
                 layout_debug_boxes_flags: Cell::new(LayoutDebugBoxesFlag::empty()),
@@ -781,6 +785,12 @@ impl<'gc> EditText<'gc> {
         self.0.is_fte.set(is_fte);
     }
 
+    pub fn set_always_justify(self, value: bool, context: &mut UpdateContext<'gc>) {
+        if self.0.always_justify.replace(value) != value {
+            self.relayout(context);
+        }
+    }
+
     pub fn layout_debug_boxes_flag(self, flag: LayoutDebugBoxesFlag) -> bool {
         self.0.layout_debug_boxes_flags.get().contains(flag)
     }
@@ -925,6 +935,7 @@ impl<'gc> EditText<'gc> {
             is_input: !self.0.flags.get().contains(EditTextFlag::READ_ONLY),
             is_word_wrap,
             font_type: self.0.font_type(),
+            justify_final_line: self.0.always_justify.get(),
         };
         let new_layout =
             html::lower_from_text_spans(&text_spans, context, layout_params, content_width);

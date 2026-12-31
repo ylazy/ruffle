@@ -25,6 +25,8 @@ pub struct LayoutParams<'gc> {
     pub is_input: bool,
     pub is_word_wrap: bool,
     pub font_type: FontType,
+    /// Whether to justify the final line too (used by FTE single-line fallbacks).
+    pub justify_final_line: bool,
 }
 
 /// Accumulates state while incrementally laying out a run of text.
@@ -111,6 +113,9 @@ pub struct LayoutBuilder<'a, 'gc> {
 
     /// The total width of the text field being laid out.
     max_bounds: Twips,
+
+    /// When set, the final line of a paragraph is justified as well.
+    justify_final_line: bool,
 }
 
 impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
@@ -142,6 +147,7 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
             is_input: params.is_input,
             is_word_wrap: params.is_word_wrap,
             font_type: params.font_type,
+            justify_final_line: params.justify_final_line,
         }
     }
 
@@ -335,7 +341,9 @@ impl<'a, 'gc> LayoutBuilder<'a, 'gc> {
             Twips::ZERO,
         );
         let interim_adjustment = max(
-            if !final_line_of_para && self.effective_alignment() == swf::TextAlign::Justify {
+            if (!final_line_of_para || self.justify_final_line)
+                && self.effective_alignment() == swf::TextAlign::Justify
+            {
                 misalignment / max(box_count.saturating_sub(1), 1)
             } else {
                 Twips::ZERO
@@ -806,7 +814,11 @@ pub fn lower_from_text_spans<'gc>(
         // When we don't know the width of the text field, we have to lay out
         // text two times: the first time to calculate the proper width, and
         // the second time to lay out text knowing the proper width.
-        let layout = lower_from_text_spans_known_width(fs, context, params.clone(), Twips::ZERO);
+        let measure_params = LayoutParams {
+            justify_final_line: false,
+            ..params.clone()
+        };
+        let layout = lower_from_text_spans_known_width(fs, context, measure_params, Twips::ZERO);
         let max_width = layout
             .lines()
             .iter()

@@ -264,10 +264,13 @@ impl<'gc> ElementFormatObject<'gc> {
 
         TextFormat {
             color: Some(self.color()),
+            alpha: Some((self.alpha().clamp(0.0, 1.0) * 255.0).round() as u8),
             size: Some(self.font_size()),
             font: Some(font),
             bold: Some(bold),
             italic: Some(italic),
+            kerning: Some(self.kerning() != KerningValue::Off),
+            letter_spacing: Some(self.tracking_left() + self.tracking_right()),
             ..TextFormat::default()
         }
     }

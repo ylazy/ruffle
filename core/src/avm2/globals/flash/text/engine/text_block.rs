@@ -4,14 +4,20 @@ use crate::avm2::activation::Activation;
 use crate::avm2::error::{Error, Error2004Type, make_error_2004, make_error_2008, make_error_2175};
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::globals::flash::display::display_object::initialize_for_allocator;
-use crate::avm2::object::{ContentElementObject, ElementData, VectorObject};
+use crate::avm2::globals::slots::flash_text_engine_text_justifier as justifier_slots;
+use crate::avm2::object::{ContentElementObject, ElementData, TObject, VectorObject};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
+use crate::avm2_stub_setter;
 use crate::display_object::{DisplayObject, EditText, TDisplayObject, TextLine};
-use crate::fte::{TextBaselineValue, TextLineCreationResultValue, TextRotationValue};
-use crate::html::{FormatSpans, TextFormat, TextSpan};
+use crate::font::FontType;
+use crate::fte::{
+    FontLookupValue, TextBaselineValue, TextLineCreationResultValue, TextLineValidity,
+    TextRotationValue,
+};
+use crate::html::{FormatSpans, LayoutParams, TextFormat, TextSpan, lower_from_text_spans};
 use crate::string::{WStr, WString};
-use crate::{avm2_stub_getter, avm2_stub_setter};
+use swf::Twips;
 
 pub use crate::avm2::object::text_block_allocator;
 
@@ -157,6 +163,10 @@ pub fn set_bidi_level<'gc>(
 
     avm2_stub_setter!(activation, "flash.text.engine.TextBlock", "bidiLevel");
 
+    for line in this.lines() {
+        line.set_validity(TextLineValidity::Invalid, activation.gc());
+    }
+
     this.set_bidi_level(value);
 
     Ok(Value::Undefined)
@@ -296,17 +306,19 @@ pub fn get_text_line_creation_result<'gc>(
 }
 
 pub fn get_first_invalid_line<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    _this: Value<'gc>,
+    _activation: &mut Activation<'_, 'gc>,
+    this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
-    avm2_stub_getter!(
-        activation,
-        "flash.text.engine.TextBlock",
-        "firstInvalidLine"
-    );
+    let this = this.as_object().unwrap().as_text_block_object().unwrap();
 
-    Ok(Value::Null)
+    let line = this
+        .lines()
+        .find(|l| !matches!(l.validity(), TextLineValidity::Valid))
+        .map(|l| l.object2().expect("Already created"))
+        .map(Value::from);
+
+    Ok(line.unwrap_or(Value::Null))
 }
 
 pub fn get_first_line<'gc>(
@@ -325,13 +337,11 @@ pub fn get_first_line<'gc>(
 }
 
 pub fn get_last_line<'gc>(
-    activation: &mut Activation<'_, 'gc>,
+    _activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap().as_text_block_object().unwrap();
-
-    avm2_stub_getter!(activation, "flash.text.engine.TextBlock", "lastLine");
 
     let line = this
         .lines()
@@ -428,6 +438,9 @@ pub fn release_lines<'gc>(
     Ok(Value::Undefined)
 }
 
+/// Maximum requested line width matching `TextLine.MAX_LINE_WIDTH`.
+const MAX_LINE_WIDTH: f64 = 1_000_000.0;
+
 pub fn do_create_text_line<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
@@ -447,44 +460,210 @@ pub fn do_create_text_line<'gc>(
         .and_then(|o| o.as_text_line());
 
     let width = args.get_f64(2);
+    let _line_offset = args.get_f64(3);
+    let fit_something = args.get_bool(4);
+
+    if width.is_nan() || width > MAX_LINE_WIDTH || (width < 0.0 && !fit_something) {
+        return Err(make_error_2004(activation, Error2004Type::ArgumentError));
+    }
+    let width = width.max(0.0);
+    let width_twips = Twips::from_pixels(width);
 
     let content = block.content().expect("Guaranteed by AS checks");
 
-    let previous_position = if let Some(previous_text_line) = previous_text_line {
+    let mut text = WString::new();
+    let mut specs = Vec::new();
+    if let Err(HandleContentError::NullElementFormat) =
+        collect_spans(content, &mut text, &mut specs)
+    {
+        // For some reason, FP handles this error as it handles an uncaught
+        // exception, and returns `null` from this method.
+        let error = make_error_2175(activation);
+        Avm2::uncaught_error(activation, None, error, "Error creating TextLine");
+        return Ok(Value::Null);
+    }
+
+    let start = if let Some(previous_text_line) = previous_text_line {
         previous_text_line.end_index() as usize
     } else {
         0
     };
 
-    let spans = match get_spans_from_content(content) {
-        Ok(spans) => spans,
-        Err(HandleContentError::NullElementFormat) => {
-            // For some reason, FP handles this error as it handles an uncaught
-            // exception, and returns `null` from this method.
-            let error = make_error_2175(activation);
+    if start >= text.len() {
+        // Covers end-of-block and content shrinking after lines were created.
+        block.set_text_line_creation_result(Some(TextLineCreationResultValue::Complete));
+        return Ok(Value::Null);
+    }
 
-            Avm2::uncaught_error(activation, None, error, "Error creating TextLine");
+    let hard_end = next_line_break(&text[start..], 0);
+    let mut content_len = hard_end;
+    while content_len > 0 && is_newline_char(text.at(start + content_len - 1)) {
+        content_len -= 1;
+    }
+    let para_content = &text[start..start + content_len];
 
+    let mut content_spans: Vec<TextSpan> = Vec::new();
+    let mut is_device = true;
+    {
+        let mut pos = 0;
+        for spec in &specs {
+            let span_start = pos;
+            let span_end = pos + spec.len;
+            pos = span_end;
+            if span_start <= start && start < span_end {
+                is_device = spec.is_device;
+            }
+            if span_end <= start || span_start >= start + content_len {
+                continue;
+            }
+            let overlap = span_end.min(start + content_len) - span_start.max(start);
+            content_spans.push(TextSpan::with_length_and_format(overlap, &spec.format));
+        }
+    }
+
+    let font_type = if is_device {
+        FontType::Device
+    } else {
+        FontType::EmbeddedCFF
+    };
+
+    let movie = *activation.context.root_swf;
+
+    let (consumed, display_len, is_last_line, is_emergency) = if content_len == 0 {
+        (hard_end, 0, true, false)
+    } else if width >= MAX_LINE_WIDTH {
+        // Fast path: unwrapped line fits in one line without an extra wrap pass.
+        (hard_end, content_len, true, false)
+    } else {
+        let format_spans = FormatSpans::from_str_and_spans(para_content, &content_spans);
+        let params = LayoutParams {
+            movie,
+            is_input: false,
+            is_word_wrap: true,
+            font_type,
+            justify_final_line: false,
+        };
+        let layout =
+            lower_from_text_spans(&format_spans, activation.context, params, Some(width_twips));
+        let lines = layout.lines();
+
+        if let Some(first_line) = lines.first()
+            && !fit_something
+            && first_line.len() <= 1
+            && first_line.bounds().width() > width_twips
+        {
+            block.set_text_line_creation_result(Some(
+                TextLineCreationResultValue::InsufficientWidth,
+            ));
             return Ok(Value::Null);
+        }
+
+        if lines.len() >= 2 {
+            let c = lines[1].start().clamp(1, content_len);
+            let emergency = c < content_len
+                && !is_break_char(para_content.at(c - 1))
+                && !is_break_char(para_content.at(c));
+            (c, c, false, emergency)
+        } else {
+            (hard_end, content_len, true, false)
         }
     };
 
-    // TODO don't discard the formatting
-    let text = spans.text();
+    let line_text = &text[start..start + display_len];
 
-    if previous_position > text.len() {
-        // This can happen when the content is changed after creating a TextLine.
-        block.set_text_line_creation_result(Some(TextLineCreationResultValue::Complete));
-        return Ok(Value::Null);
+    let line_justification = block
+        .text_justifier()
+        .map(|j| j.get_slot(justifier_slots::_LINE_JUSTIFICATION))
+        .map(|v| v.coerce_to_string(activation))
+        .transpose()?;
+    let should_justify = match line_justification {
+        Some(ref s) => {
+            let lj: &WStr = s;
+            if lj == WStr::from_units(b"all") {
+                true
+            } else if lj == WStr::from_units(b"allButLast")
+                || lj == WStr::from_units(b"allButMandatoryBreak")
+            {
+                !is_last_line
+            } else {
+                false
+            }
+        }
+        None => false,
+    };
+
+    let text_line = if let Some(line) = line_to_use {
+        line.reset_properties(activation.gc());
+        line.fallback().set_width(activation.context, width);
+        line
+    } else {
+        create_text_line(activation, width)
+    };
+
+    let text_line_instance = text_line.object2().expect("Already created the object2");
+    let fallback = text_line.fallback();
+
+    fallback.set_word_wrap(false, activation.context);
+    fallback.set_is_device_font(activation.context, is_device);
+
+    // Default format matches the starting run so terminator-only lines get real metrics.
+    {
+        let mut pos = 0;
+        let line_format = specs.iter().find_map(|spec| {
+            pos += spec.len;
+            (start < pos).then_some(&spec.format)
+        });
+        if let Some(format) = line_format {
+            fallback.set_new_text_format(format.clone());
+        }
+    }
+    fallback.set_text(line_text, activation.context);
+
+    {
+        let mut pos = 0;
+        for spec in &specs {
+            let span_start = pos;
+            let span_end = pos + spec.len;
+            pos = span_end;
+            let seg_start = span_start.max(start);
+            let seg_end = span_end.min(start + display_len);
+            if seg_start >= seg_end {
+                continue;
+            }
+            fallback.set_text_format(
+                seg_start - start,
+                seg_end - start,
+                spec.format.clone(),
+                activation.context,
+            );
+        }
     }
 
-    let next_position = next_line_break(text, previous_position);
-
-    if text.is_empty() || next_position == text.len() && previous_position == next_position {
-        // No more text.
-        block.set_text_line_creation_result(Some(TextLineCreationResultValue::Complete));
-        return Ok(Value::Null);
+    fallback.set_always_justify(should_justify, activation.context);
+    if should_justify {
+        fallback.set_text_format(
+            0,
+            display_len,
+            TextFormat {
+                align: Some(swf::TextAlign::Justify),
+                ..Default::default()
+            },
+            activation.context,
+        );
     }
+
+    let gutter = EditText::GUTTER.to_pixels();
+    let (measured_width, measured_height) = fallback.measure_text(activation.context);
+    let field_width = if should_justify {
+        width
+    } else {
+        measured_width.to_pixels()
+    };
+    fallback.set_width(activation.context, field_width + gutter * 2.0);
+    fallback.set_height(
+        activation.context,
+        measured_height.to_pixels() + gutter * 2.0,
+    );
 
     let line_index = if let Some(previous_text_line) = previous_text_line {
         previous_text_line.line_index() + 1
@@ -492,73 +671,40 @@ pub fn do_create_text_line<'gc>(
         0
     };
 
-    // `do_create_text_line` is called from both `TextBlock.recreateTextLine`
-    // and `TextBlock.createTextLine`. The former passes this method an existing
-    // `TextLine` to reuse, while the latter expects this method to create a new
-    // `TextLine`.
-    let text_line = if let Some(line) = line_to_use {
-        // `TextLine.recreateTextLine` is the caller: completely reset the
-        // properties of the passed line and use it.
-        line.reset_properties(activation.gc());
-        line.fallback().set_width(activation.context, width);
-        line
-    } else {
-        // `TextLine.createTextLine` is the caller: create a new `TextLine`.
-        create_text_line(activation, width)
-    };
-
-    let text_line_instance = text_line.object2().expect("Already created the object2");
-    let fallback = text_line.fallback();
-
-    let subtext = &text[previous_position..next_position];
-
-    // Strip trailing mandatory terminators (LF, CR, CRLF, U+2028, U+2029) so
-    // they do not double-break or contribute glyph width in the fallback field.
-    let mut display_len = subtext.len();
-    while display_len > 0 && matches!(subtext.at(display_len - 1), 0x0A | 0x0D | 0x2028 | 0x2029) {
-        display_len -= 1;
-    }
-    let displayed_text = &subtext[..display_len];
-
-    fallback.set_text(displayed_text, activation.context);
-
-    let format = spans
-        .span(0)
-        .expect("Non-empty text should have at least one span")
-        .get_text_format();
-
-    apply_format(activation, fallback, format);
-
+    let raw_slice = &text[start..start + consumed];
+    text_line.set_validity(TextLineValidity::Valid, activation.gc());
     text_line.set_text_block(Some(block), activation.gc());
     text_line.set_specified_width(width);
     text_line.set_baseline_zero(block.baseline_zero());
-    text_line.set_raw_text_length(subtext.len() as u32);
+    text_line.set_raw_text_length(consumed as u32);
     text_line.set_display_len(display_len as u32);
-    text_line.set_atom_spans(TextLine::build_atom_spans(subtext, display_len));
-    text_line.set_begin_index(previous_position as u32);
-    text_line.set_end_index(next_position as u32);
+    text_line.set_atom_spans(TextLine::build_atom_spans(raw_slice, display_len));
+    text_line.set_begin_index(start as u32);
+    text_line.set_end_index((start + consumed) as u32);
     text_line.set_line_index(line_index);
 
     if let Some(previous_line) = previous_text_line {
         text_line.set_previous_line(Some(previous_line), activation.gc());
+        text_line.set_next_line(None, activation.gc());
         previous_line.set_next_line(Some(text_line), activation.gc());
     } else {
-        // If there's no previous line, then this is the first line.
+        text_line.set_previous_line(None, activation.gc());
+        text_line.set_next_line(None, activation.gc());
         block.set_first_line(Some(text_line), activation.gc());
     }
 
-    // TODO correctly set the `validity`, `nextLine`, and `prevLine` properties
-    // of the lines coming after this line
-
-    block.set_text_line_creation_result(Some(TextLineCreationResultValue::Success));
+    let result = if is_emergency {
+        TextLineCreationResultValue::Emergency
+    } else {
+        TextLineCreationResultValue::Success
+    };
+    block.set_text_line_creation_result(Some(result));
 
     Ok(text_line_instance.into())
 }
 
 fn create_text_line<'gc>(activation: &mut Activation<'_, 'gc>, width: f64) -> TextLine<'gc> {
     let class = activation.avm2().classes().textline;
-
-    // TODO should we use the caller's movie instead? Does it matter?
     let movie = *activation.context.root_swf;
 
     let fallback = EditText::new_fte(activation.context, movie, 0.0, 0.0, width, 15.0);
@@ -572,54 +718,48 @@ enum HandleContentError {
     NullElementFormat,
 }
 
-fn get_spans_from_content(
-    content: ContentElementObject,
-) -> Result<FormatSpans, HandleContentError> {
-    let mut all_text = WString::new();
-    let mut all_spans = Vec::new();
-
-    handle_content_element(content, &mut all_text, &mut all_spans)?;
-
-    let mut spans = FormatSpans::from_str_and_spans(&all_text, &all_spans);
-    spans.normalize();
-    Ok(spans)
+struct SpanSpec {
+    len: usize,
+    format: TextFormat,
+    is_device: bool,
 }
 
-fn handle_content_element(
+fn collect_spans(
     content: ContentElementObject,
-    all_text: &mut WString,
-    all_spans: &mut Vec<TextSpan>,
+    text: &mut WString,
+    specs: &mut Vec<SpanSpec>,
 ) -> Result<(), HandleContentError> {
     let data = content.element_data();
-    let format = content.element_format();
 
     match &*data {
-        ElementData::Text { text } => {
-            // If `text` is `None`, FP just completely ignores the element. It
-            // doesn't even check its `elementFormat`.
-            if let Some(text) = text {
-                all_text.push_str(text);
-
-                let format = format.ok_or(HandleContentError::NullElementFormat)?;
-                let text_format = format.as_text_format();
-
-                let span = TextSpan::with_length_and_format(text.len(), &text_format);
-                all_spans.push(span);
+        ElementData::Text {
+            text: element_text, ..
+        } => {
+            // If `text` is `None`, FP ignores the element without checking `elementFormat`.
+            if let Some(element_text) = element_text {
+                let (format, is_device) = text_format_for(content)?;
+                text.push_str(element_text);
+                specs.push(SpanSpec {
+                    len: element_text.len(),
+                    format,
+                    is_device,
+                });
             }
         }
         ElementData::Group { elements } => {
-            // TODO: The docs say GroupElement's format has some effects?
             for element in elements {
-                handle_content_element(*element, all_text, all_spans)?;
+                collect_spans(*element, text, specs)?;
             }
         }
         ElementData::Graphic => {
             // FP represents a graphic element as U+FDEF in the raw text.
-            all_text.push(0xFDEF);
-            let format = format.ok_or(HandleContentError::NullElementFormat)?;
-            let text_format = format.as_text_format();
-            let span = TextSpan::with_length_and_format(1, &text_format);
-            all_spans.push(span);
+            let (format, is_device) = text_format_for(content)?;
+            text.push(0xFDEF);
+            specs.push(SpanSpec {
+                len: 1,
+                format,
+                is_device,
+            });
         }
         ElementData::Invalid => {
             unreachable!(
@@ -631,45 +771,38 @@ fn handle_content_element(
     Ok(())
 }
 
+fn text_format_for(
+    content: ContentElementObject,
+) -> Result<(TextFormat, bool), HandleContentError> {
+    let ef = content
+        .element_format()
+        .ok_or(HandleContentError::NullElementFormat)?;
+    let fd = ef.font_description();
+    let is_device = fd.font_lookup() == FontLookupValue::Device;
+    Ok((ef.as_text_format(), is_device))
+}
+
+fn is_break_char(c: u16) -> bool {
+    matches!(c, 0x20 | 0x09 | 0x0A | 0x0D | 0x2028 | 0x2029)
+}
+
+fn is_newline_char(c: u16) -> bool {
+    matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029)
+}
+
 fn next_line_break(text: &WStr, start: usize) -> usize {
     let remaining_text = &text[start..];
-    let len = remaining_text
-        .iter()
-        .position(|ch| matches!(ch, 0x0A | 0x0D | 0x2028 | 0x2029))
-        // Include the separator.
-        .map(|pos| {
-            if remaining_text.get(pos) == Some(0x0D) && remaining_text.get(pos + 1) == Some(0x0A) {
-                pos + 2
-            } else {
-                pos + 1
-            }
-        });
+    let len = remaining_text.iter().position(is_newline_char).map(|pos| {
+        if remaining_text.get(pos) == Some(0x0D) && remaining_text.get(pos + 1) == Some(0x0A) {
+            pos + 2
+        } else {
+            pos + 1
+        }
+    });
 
     if let Some(len) = len {
         start + len
     } else {
         text.len()
     }
-}
-
-fn apply_format<'gc>(
-    activation: &mut Activation<'_, 'gc>,
-    edit_text: EditText<'gc>,
-    format: TextFormat,
-) {
-    // TODO: Handle device font/non-device font properly
-    edit_text.set_is_device_font(activation.context, false);
-    edit_text.set_text_format(
-        0,
-        edit_text.text_length(),
-        format.clone(),
-        activation.context,
-    );
-    edit_text.set_new_text_format(format);
-
-    edit_text.set_word_wrap(true, activation.context);
-
-    let measured_text = edit_text.measure_text(activation.context);
-    let height = measured_text.1 + EditText::GUTTER * 2;
-    edit_text.set_height(activation.context, height.to_pixels());
 }

@@ -141,6 +141,7 @@ pub struct TextFormat {
     pub font: Option<WString>,
     pub size: Option<f64>,
     pub color: Option<swf::Color>,
+    pub alpha: Option<u8>,
     pub align: Option<swf::TextAlign>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
@@ -174,6 +175,7 @@ impl TextFormat {
             font: None,
             size: None,
             color: None,
+            alpha: None,
             align: None,
             bold: None,
             italic: None,
@@ -244,6 +246,7 @@ impl TextFormat {
                     .map(|color| swf::Color::from_rgb(color.to_rgb(), 0))
                     .unwrap_or_else(|| swf::Color::TRANSPARENT),
             ),
+            alpha: None,
             align: Some(align),
             bold: if et.is_html() {
                 Some(false)
@@ -287,6 +290,11 @@ impl TextFormat {
             },
             color: if self.color == rhs.color {
                 self.color
+            } else {
+                None
+            },
+            alpha: if self.alpha == rhs.alpha {
+                self.alpha
             } else {
                 None
             },
@@ -378,6 +386,7 @@ impl TextFormat {
             font: self.font.filter(|f| !f.is_empty()).or(rhs.font),
             size: self.size.or(rhs.size),
             color: self.color.or(rhs.color),
+            alpha: self.alpha.or(rhs.alpha),
             align: self.align.or(rhs.align),
             bold: self.bold.or(rhs.bold),
             italic: self.italic.or(rhs.italic),
@@ -436,6 +445,7 @@ pub struct TextSpanFont {
     pub face: WString,
     pub size: f64,
     pub color: swf::Color,
+    pub alpha: u8,
     pub letter_spacing: f64,
     pub kerning: bool,
 }
@@ -480,6 +490,7 @@ impl Default for TextSpanFont {
                 b: 0,
                 a: 0,
             },
+            alpha: 255,
             kerning: false,
             letter_spacing: 0.0,
         }
@@ -504,6 +515,10 @@ impl TextSpanFont {
 
         if let Some(color) = tf.color {
             self.color = color;
+        }
+
+        if let Some(alpha) = tf.alpha {
+            self.alpha = alpha;
         }
 
         if let Some(kerning) = &tf.kerning {
@@ -627,6 +642,7 @@ impl TextSpan {
             font: Some(self.font.face.clone()),
             size: Some(self.font.size),
             color: Some(self.font.color),
+            alpha: Some(self.font.alpha),
             align: Some(self.align),
             bold: Some(self.style.bold),
             italic: Some(self.style.italic),

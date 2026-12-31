@@ -30,7 +30,7 @@ impl EvalParameters {
     /// Convert the formatting on a text span over to font evaluation
     /// parameters.
     pub fn from_span(span: &TextSpan) -> Self {
-        let color = swf::Color::from_rgb(span.font.color.to_rgb(), 0xFF);
+        let color = swf::Color::from_rgb(span.font.color.to_rgb(), span.font.alpha);
         Self {
             height: Twips::from_pixels(span.font.size),
             letter_spacing: Twips::from_pixels(span.font.letter_spacing),
