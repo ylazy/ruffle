@@ -1,6 +1,6 @@
 use crate::context::RenderContext;
 use crate::tessellation_cache::{
-    Tessellation, TessellationCache, TessellationKey, has_drawable_stroke,
+    Scale9TessellationCache, Tessellation, TessellationCache, TessellationKey, has_drawable_stroke,
 };
 use ruffle_render::backend::{RenderBackend, ShapeHandle};
 use ruffle_render::bitmap::{BitmapHandle, BitmapInfo, BitmapSize, BitmapSource};
@@ -21,6 +21,7 @@ pub struct Drawing {
     /// Only created for drawings with strokes, when they are first rendered,
     /// and boxed as most drawings never need it.
     scaled_handle: OnceCell<Box<RefCell<TessellationCache>>>,
+    scale9_cache: Scale9TessellationCache,
     shape_bounds: Rectangle<Twips>,
     edge_bounds: Rectangle<Twips>,
     paths: Vec<DrawingPath>,
@@ -47,6 +48,7 @@ impl Drawing {
         Self {
             render_handle: OnceCell::new(),
             scaled_handle: OnceCell::new(),
+            scale9_cache: Default::default(),
             shape_bounds: Default::default(),
             edge_bounds: Default::default(),
             paths: Vec::new(),
@@ -67,6 +69,7 @@ impl Drawing {
         self.render_handle.take();
         self.scaled_handle.take();
         self.has_drawable_stroke.take();
+        self.scale9_cache.clear();
     }
 
     /// Set fill style and reset fill rule to default.
@@ -125,6 +128,7 @@ impl Drawing {
         // An empty drawing doesn't need to hold onto a `ShapeHandle`.
         self.render_handle.take();
         self.scaled_handle.take();
+        self.scale9_cache.clear();
     }
 
     pub fn set_line_style(&mut self, style: Option<LineStyle>) {
@@ -419,6 +423,27 @@ impl Drawing {
     }
 
     pub fn render(&self, context: &mut RenderContext) {
+        if let Some(scale9) = context.scale9()
+            && !self.is_empty
+        {
+            let mut transform = context.transform_stack.transform();
+            transform.matrix *= scale9.sliced_to_local();
+
+            // Slicing already scaled the strokes, so the minimum stroke width has to scale too.
+            // Capped, as a child squashed almost flat would need endless detail.
+            let key = TessellationKey::Scale((1.0 / scale9.stroke_scale()).min(100.0));
+            let tessellate = || {
+                let shape = scale9.slice(self.distill());
+                context
+                    .renderer
+                    .register_shape_with_scale(shape, self, key.scale())
+            };
+            let handle = self.scale9_cache.get_or_tessellate(scale9, key, tessellate);
+
+            context.commands.render_shape(handle, transform);
+            return;
+        }
+
         let transform = context.transform_stack.transform();
         let matrix = context
             .renderer

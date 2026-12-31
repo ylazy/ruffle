@@ -2296,6 +2296,7 @@ impl Player {
                 use_bitmap_cache: true,
                 stage,
                 player_runtime: this.player_runtime,
+                scale9_stack: Vec::new(),
             };
 
             Self::apply_pending_autosize_bounds(stage);

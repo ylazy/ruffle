@@ -8,7 +8,9 @@ use crate::display_object::{BoundsMode, DisplayObjectBase, HitTestOptions, TDisp
 use crate::drawing::Drawing;
 use crate::library::MovieLibrarySource;
 use crate::tag_utils::SwfMovie;
-use crate::tessellation_cache::{Tessellation, TessellationCache, TessellationKey};
+use crate::tessellation_cache::{
+    Scale9TessellationCache, Tessellation, TessellationCache, TessellationKey,
+};
 use crate::vminterface::Instantiator;
 use core::fmt;
 use gc_arena::barrier::unlock;
@@ -17,6 +19,7 @@ use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::commands::CommandHandler;
+use ruffle_render::shape_utils::DistilledShape;
 use std::cell::{OnceCell, RefCell, RefMut};
 use swf::{CharacterId, Point, Rectangle, Twips};
 
@@ -43,6 +46,9 @@ pub struct GraphicData<'gc> {
     /// This is lazily allocated on demand, to make `GraphicData` smaller in the common case.
     #[collect(require_static)]
     drawing: OnceCell<Box<RefCell<Drawing>>>,
+    /// The library shape 9-sliced for this instance.
+    #[collect(require_static)]
+    scale9_cache: Scale9TessellationCache,
 }
 
 impl<'gc> Graphic<'gc> {
@@ -69,6 +75,7 @@ impl<'gc> Graphic<'gc> {
                 class: Lock::new(None),
                 avm2_object: Lock::new(None),
                 drawing: OnceCell::new(),
+                scale9_cache: Default::default(),
             },
         ))
     }
@@ -103,6 +110,7 @@ impl<'gc> Graphic<'gc> {
                 class: Lock::new(None),
                 avm2_object: Lock::new(None),
                 drawing: OnceCell::new(),
+                scale9_cache: Default::default(),
             },
         ))
     }
@@ -145,15 +153,7 @@ impl<'gc> Graphic<'gc> {
         }
 
         // Tessellate at the current scale
-        let library = context
-            .library
-            .library_for_movie(shared.movie)
-            .expect("Graphic's movie has a library");
-        let new_handle = context.renderer.register_shape_with_scale(
-            (&shared.shape).into(),
-            &MovieLibrarySource { library },
-            key.scale(),
-        );
+        let new_handle = self.tessellate(context, (&shared.shape).into(), key);
 
         {
             let mut cache = shared.scaled_handle.borrow_mut();
@@ -170,6 +170,24 @@ impl<'gc> Graphic<'gc> {
         }
 
         new_handle
+    }
+
+    fn tessellate(
+        self,
+        context: &mut RenderContext<'_, 'gc>,
+        shape: DistilledShape,
+        key: TessellationKey,
+    ) -> ShapeHandle {
+        let library = context
+            .library
+            .library_for_movie(self.0.shared.get().movie)
+            .expect("Graphic's movie has a library");
+
+        context.renderer.register_shape_with_scale(
+            shape,
+            &MovieLibrarySource { library },
+            key.scale(),
+        )
     }
 }
 
@@ -233,6 +251,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
             .get_graphic(id)
         {
             self.set_shared(context.gc(), new_graphic.0.shared.get());
+            self.0.scale9_cache.clear();
         } else {
             tracing::warn!("PlaceObject: expected Graphic at character ID {}", id);
         }
@@ -240,7 +259,11 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
     }
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
-        if !context.is_offscreen
+        let scale9 = context.scale9();
+
+        // TODO: Cull sliced shapes too; they can be drawn outside their plain bounds.
+        if scale9.is_none()
+            && !context.is_offscreen
             && !self
                 .world_bounds(BoundsMode::Engine)
                 .intersects(&context.stage.view_bounds())
@@ -252,14 +275,26 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
         if let Some(drawing) = self.0.drawing.get() {
             drawing.borrow().render(context);
         } else if !self.0.shared.get().shape.shape.is_empty() {
-            let transform = context.transform_stack.transform();
+            let mut transform = context.transform_stack.transform();
+            if let Some(scale9) = scale9 {
+                transform.matrix *= scale9.sliced_to_local();
+            }
 
             let key = if context.renderer.supports_scaled_shapes() {
                 TessellationKey::from_matrix(&transform.matrix, false)
             } else {
                 TessellationKey::Scale(1.0)
             };
-            let handle = self.get_or_retessellate_handle(context, key);
+
+            let handle = match scale9 {
+                Some(scale9) => self.0.scale9_cache.get_or_tessellate(scale9, key, || {
+                    let shared = self.0.shared.get();
+                    let shape = scale9.slice((&shared.shape).into());
+
+                    self.tessellate(context, shape, key)
+                }),
+                None => self.get_or_retessellate_handle(context, key),
+            };
 
             context.commands.render_shape(handle, transform)
         }
