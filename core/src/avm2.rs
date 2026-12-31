@@ -212,6 +212,12 @@ pub struct Avm2<'gc> {
     /// thrown by one of its listeners is only logged.
     #[collect(require_static)]
     dispatching_uncaught_error: bool,
+
+    /// Set to `true` by `flash.system.System.gc()`. Read and cleared by
+    /// `Player::update` after each frame's incremental GC pass; when set,
+    /// a full collection cycle is performed.
+    #[collect(require_static)]
+    pub force_full_gc: std::cell::Cell<bool>,
 }
 
 /// Maximum number of `LoaderInfo`s an `uncaughtError` event bubbles through.
@@ -269,6 +275,8 @@ impl<'gc> Avm2<'gc> {
             loader_infos: Vec::new(),
             loader_infos_prune_at: 64,
             dispatching_uncaught_error: false,
+
+            force_full_gc: std::cell::Cell::new(false),
         }
     }
 
