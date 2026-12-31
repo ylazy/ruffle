@@ -1681,6 +1681,15 @@ impl Player {
             }
 
             let cur_over_object = context.mouse_data.hovered;
+            // If the object under a stationary mouse changed, process it through
+            // the normal rollover path. Preserve hover driven by keyboard focus.
+            if skip_mouse_hover
+                && !InteractiveObject::option_ptr_eq(cur_over_object, context.focus_tracker.get())
+                && !InteractiveObject::option_ptr_eq(cur_over_object, new_over_object)
+            {
+                skip_mouse_hover = false;
+            }
+
             // Check if a new object has been hovered over.
             if !skip_mouse_hover
                 && !InteractiveObject::option_ptr_eq(cur_over_object, new_over_object)
