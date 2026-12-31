@@ -2179,7 +2179,7 @@ impl Player {
 
         // Flash Player has a render phase after every frame, before any timer
         // runs, whether or not the frame ends up on screen.
-        self.broadcast_render_if_invalidated();
+        let had_stage_invalidate = self.broadcast_render_if_invalidated();
 
         let visual_gen = crate::display_object::visual_dirty_generation();
         let (stage_invalidated, caret_blink_visible) = self.enter_arena(|_, gc_root, _| {
@@ -2197,6 +2197,7 @@ impl Player {
 
         if visual_gen != self.last_rendered_visual_gen
             || stage_invalidated
+            || had_stage_invalidate
             || caret_blink_visible != self.last_caret_blink_visible
             || has_debug_rects
         {
@@ -2206,7 +2207,7 @@ impl Player {
 
     /// Dispatches `Event.RENDER` if `Stage.invalidate()` was called since the
     /// last time it was dispatched.
-    fn broadcast_render_if_invalidated(&mut self) {
+    fn broadcast_render_if_invalidated(&mut self) -> bool {
         let invalidated = self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated());
 
         if invalidated {
@@ -2215,6 +2216,8 @@ impl Player {
                 stage.broadcast_render(context);
             });
         }
+
+        invalidated
     }
 
     pub fn render(&mut self) {
