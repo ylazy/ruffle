@@ -545,16 +545,16 @@ pub trait TInteractiveObject<'gc>:
         context: &mut UpdateContext<'gc>,
         event: ClipEvent<'gc>,
     ) -> ClipEventResult {
-        if !self.mouse_enabled() {
-            return ClipEventResult::NotHandled;
-        }
-
         if self.filter_clip_event(context, event) == ClipEventResult::NotHandled {
             return ClipEventResult::NotHandled;
         }
 
         if self.propagate_to_children(context, event) == ClipEventResult::Handled {
             return ClipEventResult::Handled;
+        }
+
+        if !self.mouse_enabled() && event.is_mouse_event() {
+            return ClipEventResult::NotHandled;
         }
 
         self.event_dispatch(context, event)
