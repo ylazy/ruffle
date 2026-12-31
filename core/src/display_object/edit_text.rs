@@ -1112,6 +1112,19 @@ impl<'gc> EditText<'gc> {
         }
     }
 
+    /// Returns `Some(true)`/`Some(false)` when this field shows a blinking caret, or `None` otherwise.
+    pub fn caret_blink_visible(self) -> Option<bool> {
+        let selection = self.0.selection.get()?;
+        if selection.is_caret()
+            && self.has_focus()
+            && !self.0.flags.get().contains(EditTextFlag::READ_ONLY)
+        {
+            Some(!selection.blinks_now())
+        } else {
+            None
+        }
+    }
+
     fn render_debug_boxes(
         self,
         context: &mut RenderContext<'_, 'gc>,

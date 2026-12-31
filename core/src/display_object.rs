@@ -26,7 +26,22 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZero;
+use std::sync::atomic::{AtomicU64, Ordering};
 use swf::{CharacterId, Color, ColorTransform, Fixed8, Fixed16, Point, Rectangle, Twips};
+
+static VISUAL_DIRTY_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Marks the display list / visual output as potentially changed so the next frame renders.
+#[inline]
+pub(crate) fn bump_visual_dirty() {
+    VISUAL_DIRTY_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns a monotonically increasing generation counter for visual mutations.
+#[inline]
+pub(crate) fn visual_dirty_generation() -> u64 {
+    VISUAL_DIRTY_GENERATION.load(Ordering::Relaxed)
+}
 
 mod avm1_button;
 mod avm2_button;
@@ -823,6 +838,7 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// Any subsequent calls will return false, indicating that you do not need to invalidate the ancestors.
     /// This is reset during rendering.
     fn invalidate_cached_bitmap(&self) -> bool {
+        bump_visual_dirty();
         if self.contains_flag(DisplayObjectFlags::CACHE_INVALIDATED) {
             return false;
         }
@@ -833,7 +849,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         true
     }
 
-    fn clear_invalidate_flag(&self) {
+    pub(crate) fn clear_invalidate_flag(&self) {
         self.set_flag(DisplayObjectFlags::CACHE_INVALIDATED, false);
     }
 

@@ -826,6 +826,7 @@ impl<'gc> BitmapRawData<'gc> {
         region: PixelRegion,
     ) {
         self.dirty_state = DirtyState::GpuModified(sync_handle, region);
+        crate::display_object::bump_visual_dirty();
         self.inform_display_objects(gc_context);
     }
 
@@ -850,6 +851,7 @@ impl<'gc> BitmapRawData<'gc> {
             }
         };
         if inform_changes {
+            crate::display_object::bump_visual_dirty();
             self.inform_display_objects(gc_context);
         }
     }

@@ -344,6 +344,10 @@ pub struct Player {
 
     run_state: RunState,
     needs_render: bool,
+    last_rendered_visual_gen: u64,
+    last_mouse_pick_visual_gen: u64,
+    last_caret_blink_visible: Option<bool>,
+    mouse_state_dirty: bool,
 
     renderer: Box<dyn RenderBackend>,
     audio: Box<dyn AudioBackend>,
@@ -631,9 +635,13 @@ impl Player {
         self.update_net_connections();
         self.update_workers();
         self.update_timers(dt);
-        self.update(|context| {
-            StreamManager::tick(context, dt);
-        });
+        let has_active_streams =
+            self.enter_arena(|_, gc_root, _| gc_root.stream_manager.has_active_streams());
+        if has_active_streams {
+            self.update(|context| {
+                StreamManager::tick(context, dt);
+            });
+        }
         self.audio.tick();
     }
 
@@ -1012,6 +1020,8 @@ impl Player {
 
         // Flash Player renders right away when the viewport is resized,
         // without waiting for the next frame.
+        self.mouse_state_dirty = true;
+        crate::display_object::bump_visual_dirty();
         self.needs_render = true;
     }
 
@@ -1124,6 +1134,17 @@ impl Player {
         let Some(event) = self.input.process_event(event) else {
             return false;
         };
+
+        if matches!(
+            event,
+            InputEvent::MouseMove { .. }
+                | InputEvent::MouseDown { .. }
+                | InputEvent::MouseUp { .. }
+                | InputEvent::MouseLeave
+                | InputEvent::MouseWheel { .. }
+        ) {
+            self.mouse_state_dirty = true;
+        }
 
         let changed_mouse_buttons = self
             .input
@@ -1931,6 +1952,8 @@ impl Player {
             self.ui.set_mouse_cursor(new_cursor)
         }
         self.mouse_cursor_needs_check = mouse_cursor_needs_check;
+        self.last_mouse_pick_visual_gen = crate::display_object::visual_dirty_generation();
+        self.mouse_state_dirty = false;
 
         needs_render
     }
@@ -2081,7 +2104,27 @@ impl Player {
             }
         });
 
-        self.needs_render = true;
+        let visual_gen = crate::display_object::visual_dirty_generation();
+        let (stage_invalidated, caret_blink_visible) = self.enter_arena(|_, gc_root, _| {
+            let caret = gc_root
+                .stage
+                .focus_tracker()
+                .get_as_edit_text()
+                .and_then(|edit| edit.caret_blink_visible());
+            (gc_root.stage.invalidated(), caret)
+        });
+        #[cfg(feature = "egui")]
+        let has_debug_rects = self.debug_ui.borrow().has_debug_rects();
+        #[cfg(not(feature = "egui"))]
+        let has_debug_rects = false;
+
+        if visual_gen != self.last_rendered_visual_gen
+            || stage_invalidated
+            || caret_blink_visible != self.last_caret_blink_visible
+            || has_debug_rects
+        {
+            self.needs_render = true;
+        }
     }
 
     pub fn render(&mut self) {
@@ -2109,6 +2152,19 @@ impl Player {
         }
 
         let mut background_color = Color::WHITE;
+        let rendered_visual_gen = crate::display_object::visual_dirty_generation();
+        let rendered_caret_blink = self.enter_arena(|_, gc_root, _| {
+            gc_root
+                .stage
+                .as_displayobject()
+                .base()
+                .clear_invalidate_flag();
+            gc_root
+                .stage
+                .focus_tracker()
+                .get_as_edit_text()
+                .and_then(|edit| edit.caret_blink_visible())
+        });
 
         let (cache_draws, commands) = self.enter_arena_mut(|gc_context, gc_root, this| {
             let stage = gc_root.stage;
@@ -2162,6 +2218,8 @@ impl Player {
                 .submit_frame(background_color, CommandList::new(), cache_draws);
         }
 
+        self.last_rendered_visual_gen = rendered_visual_gen;
+        self.last_caret_blink_visible = rendered_caret_blink;
         self.needs_render = false;
     }
 
@@ -2459,7 +2517,12 @@ impl Player {
         self.mutate_with_update_context(|context| {
             Self::update_drag(context);
         });
-        self.update_mouse_state(EnumSet::empty(), false, &mut false);
+        if self.mouse_state_dirty
+            || self.mouse_cursor_needs_check
+            || crate::display_object::visual_dirty_generation() != self.last_mouse_pick_visual_gen
+        {
+            self.update_mouse_state(EnumSet::empty(), false, &mut false);
+        }
 
         // GC
         self.gc_arena.borrow_mut().collect_debt();
@@ -3185,6 +3248,10 @@ impl PlayerBuilder {
                     RunState::Suspended
                 },
                 needs_render: true,
+                last_rendered_visual_gen: 0,
+                last_mouse_pick_visual_gen: 0,
+                last_caret_blink_visible: None,
+                mouse_state_dirty: true,
                 self_reference: self_ref.clone(),
                 load_behavior: self.load_behavior,
                 spoofed_url: self.spoofed_url.clone(),
@@ -3453,5 +3520,35 @@ mod frame_pacing_tests {
                 .chunks(2)
                 .all(|pair| pair == [0, 1])
         );
+    }
+
+    #[test]
+    fn idle_empty_stage_skips_redundant_render() {
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .with_frame_rate(Some(60.0))
+            .with_tick_mode(TickMode::ConstantRate)
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+
+        player.render();
+        assert!(!player.needs_render());
+
+        player.run_frame();
+        assert!(!player.needs_render());
+
+        crate::display_object::bump_visual_dirty();
+        player.run_frame();
+        assert!(player.needs_render());
+
+        player.render();
+        assert!(!player.needs_render());
+
+        player.mutate_with_update_context(|context| {
+            context.stage.set_invalidated(true);
+        });
+        player.run_frame();
+        assert!(player.needs_render());
     }
 }

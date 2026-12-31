@@ -203,6 +203,7 @@ impl<'gc> Stage<'gc> {
 
     pub fn set_background_color(self, color: Option<Color>) {
         self.0.background_color.set(color);
+        crate::display_object::bump_visual_dirty();
     }
 
     pub fn inverse_view_matrix(self) -> Matrix {
@@ -222,7 +223,8 @@ impl<'gc> Stage<'gc> {
     }
 
     pub fn set_letterbox(self, letterbox: Letterbox) {
-        self.0.letterbox.set(letterbox)
+        self.0.letterbox.set(letterbox);
+        crate::display_object::bump_visual_dirty();
     }
 
     /// Get the size of the SWF file.
@@ -289,6 +291,7 @@ impl<'gc> Stage<'gc> {
         context.renderer.set_quality(quality);
 
         // Flash Player redraws right away when the quality is changed.
+        crate::display_object::bump_visual_dirty();
         *context.needs_render = true;
     }
 
@@ -409,6 +412,7 @@ impl<'gc> Stage<'gc> {
 
         if result.is_ok() {
             self.0.display_state.set(display_state);
+            crate::display_object::bump_visual_dirty();
             self.fire_fullscreen_event(context);
         }
     }
@@ -459,6 +463,7 @@ impl<'gc> Stage<'gc> {
     /// Sets the window mode.
     pub fn set_window_mode(self, window_mode: WindowMode) {
         self.0.window_mode.set(window_mode);
+        crate::display_object::bump_visual_dirty();
     }
 
     pub fn view_bounds(self) -> Rectangle<Twips> {
@@ -607,6 +612,7 @@ impl<'gc> Stage<'gc> {
         };
 
         self.0.view_bounds.set(stage_tx * view_bounds);
+        crate::display_object::bump_visual_dirty();
 
         // Fire resize handler if stage size has changed.
         if scale_mode == StageScaleMode::NoScale && stage_size_changed {

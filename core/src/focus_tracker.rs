@@ -24,7 +24,7 @@ pub struct FocusTrackerData<'gc> {
     highlight: Cell<Highlight>,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub enum Highlight {
     /// The focus is highlighted and the highlight is visible on the screen.
     ///
@@ -73,7 +73,9 @@ impl<'gc> FocusTracker<'gc> {
     }
 
     pub fn reset_highlight(&self) {
-        self.0.highlight.set(Highlight::Inactive);
+        if self.0.highlight.replace(Highlight::Inactive) != Highlight::Inactive {
+            crate::display_object::bump_visual_dirty();
+        }
     }
 
     pub fn get(&self) -> Option<InteractiveObject<'gc>> {
@@ -355,7 +357,10 @@ impl<'gc> FocusTracker<'gc> {
     }
 
     pub fn update_highlight(&self, context: &mut UpdateContext<'gc>) {
-        self.0.highlight.replace(self.calculate_highlight(context));
+        let next = self.calculate_highlight(context);
+        if self.0.highlight.replace(next) != next {
+            crate::display_object::bump_visual_dirty();
+        }
     }
 
     fn calculate_highlight(self, context: &mut UpdateContext<'gc>) -> Highlight {

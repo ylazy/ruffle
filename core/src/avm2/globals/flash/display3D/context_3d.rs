@@ -213,7 +213,7 @@ pub fn draw_triangles<'gc>(
 }
 
 pub fn present<'gc>(
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     _args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
@@ -221,6 +221,7 @@ pub fn present<'gc>(
 
     if let Some(context) = this.as_context_3d() {
         context.present();
+        *activation.context.needs_render = true;
     }
     Ok(Value::Undefined)
 }

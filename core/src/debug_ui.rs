@@ -202,6 +202,25 @@ impl DebugUi {
         self.display_objects.insert(handle, Default::default());
     }
 
+    pub fn has_debug_rects(&self) -> bool {
+        self.display_objects.values().any(|w| {
+            w.debug_rect_color().is_some()
+                || w.hovered_debug_rect().is_some()
+                || w.hovered_bounds().is_some()
+        }) || self
+            .display_object_search
+            .as_ref()
+            .is_some_and(|w| !w.hovered_debug_rects().is_empty())
+            || self
+                .avm1_objects
+                .values()
+                .any(|w| w.hovered_debug_rect().is_some())
+            || self
+                .avm2_objects
+                .values()
+                .any(|w| w.hovered_debug_rect().is_some())
+    }
+
     pub fn draw_debug_rects<'gc>(
         &self,
         context: &mut RenderContext<'_, 'gc>,
