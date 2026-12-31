@@ -41,8 +41,8 @@ use wasm_bindgen::prelude::*;
 use web_sys::{
     AddEventListenerOptions, ClipboardEvent, Element, ErrorEvent, Event, EventTarget, FocusEvent,
     Gamepad as WebGamepad, GamepadButton as WebGamepadButton, HtmlCanvasElement, HtmlElement,
-    KeyboardEvent, Node, PageTransitionEvent, PointerEvent, ShadowRoot, WebGlContextEvent,
-    WheelEvent, Window,
+    KeyboardEvent, Node, PageTransitionEvent, PointerEvent, ResizeObserver, ShadowRoot,
+    WebGlContextEvent, WheelEvent, Window,
 };
 
 static RUFFLE_GLOBAL_PANIC: Once = Once::new();
@@ -123,11 +123,17 @@ struct RuffleInstance {
     canvas_width: i32,
     canvas_height: i32,
     device_pixel_ratio: f64,
+    needs_resize_check: bool,
+    has_connected_gamepad: bool,
     window: Window,
     timestamp: Option<f64>,
     animation_handler: Option<AnimationHandler>, // requestAnimationFrame callback
     animation_handler_id: Option<NonZeroI32>,    // requestAnimationFrame id
     background_tick_mode: bool,
+    resize_observer: Option<(ResizeObserver, Closure<dyn FnMut(js_sys::Array)>)>,
+    window_resize_callback: Option<JsCallback<Event>>,
+    gamepad_connected_callback: Option<JsCallback<Event>>,
+    gamepad_disconnected_callback: Option<JsCallback<Event>>,
     mouse_move_callback: Option<JsCallback<PointerEvent>>,
     mouse_enter_callback: Option<JsCallback<PointerEvent>>,
     mouse_leave_callback: Option<JsCallback<PointerEvent>>,
@@ -542,6 +548,12 @@ impl RuffleHandle {
             callstack = Some(core.callstack());
         }
 
+        let has_connected_gamepad = window
+            .navigator()
+            .get_gamepads()
+            .ok()
+            .is_some_and(|pads| pads.iter().any(|p| !p.is_null() && !p.is_undefined()));
+
         // Create instance.
         let instance = RuffleInstance {
             core: player.core,
@@ -551,10 +563,16 @@ impl RuffleHandle {
             canvas_width: 0, // Initialize canvas width and height to 0 to force an initial canvas resize.
             canvas_height: 0,
             device_pixel_ratio: window.device_pixel_ratio(),
+            needs_resize_check: true,
+            has_connected_gamepad,
             window: window.clone(),
             animation_handler: None,
             animation_handler_id: None,
             background_tick_mode: false,
+            resize_observer: None,
+            window_resize_callback: None,
+            gamepad_connected_callback: None,
+            gamepad_disconnected_callback: None,
             mouse_move_callback: None,
             mouse_enter_callback: None,
             mouse_leave_callback: None,
@@ -908,6 +926,54 @@ impl RuffleHandle {
                     });
                 },
             ));
+
+            // Event-driven resize tracking (canvas ResizeObserver + window resize for DPR zoom changes).
+            let resize_cb: Closure<dyn FnMut(js_sys::Array)> =
+                Closure::new(move |_entries: js_sys::Array| {
+                    let _ = ruffle.with_instance_mut(|instance| {
+                        instance.needs_resize_check = true;
+                    });
+                });
+            if let Ok(observer) = ResizeObserver::new(resize_cb.as_ref().unchecked_ref()) {
+                observer.observe(&player.canvas);
+                instance.resize_observer = Some((observer, resize_cb));
+            }
+            instance.window_resize_callback = Some(JsCallback::register(
+                &window,
+                "resize",
+                false,
+                move |_js_event: Event| {
+                    let _ = ruffle.with_instance_mut(|instance| {
+                        instance.needs_resize_check = true;
+                    });
+                },
+            ));
+
+            // Event-driven gamepad polling: only poll `navigator.getGamepads()` when connected.
+            instance.gamepad_connected_callback = Some(JsCallback::register(
+                &window,
+                "gamepadconnected",
+                false,
+                move |_js_event: Event| {
+                    let _ = ruffle.with_instance_mut(|instance| {
+                        instance.has_connected_gamepad = true;
+                    });
+                },
+            ));
+            instance.gamepad_disconnected_callback = Some(JsCallback::register(
+                &window,
+                "gamepaddisconnected",
+                false,
+                move |_js_event: Event| {
+                    let _ =
+                        ruffle.with_instance_mut(|instance| {
+                            instance.has_connected_gamepad =
+                                instance.window.navigator().get_gamepads().ok().is_some_and(
+                                    |pads| pads.iter().any(|p| !p.is_null() && !p.is_undefined()),
+                                );
+                        });
+                },
+            ));
         })?;
 
         // Set initial timestamp and do initial tick to start animation loop.
@@ -1141,34 +1207,38 @@ impl RuffleHandle {
         let mut new_dimensions = None;
         let mut gamepad_button_events = Vec::new();
         let _ = self.with_instance_mut(|instance| {
-            // Check for canvas resize.
-            let canvas_width = instance.canvas.client_width();
-            let canvas_height = instance.canvas.client_height();
-            let device_pixel_ratio = instance.window.device_pixel_ratio(); // Changes via user zooming.
-            if instance.canvas_width != canvas_width
-                || instance.canvas_height != canvas_height
-                || (instance.device_pixel_ratio - device_pixel_ratio).abs() >= f64::EPSILON
-            {
-                // If a canvas resizes, its drawing context will get scaled. You must reset
-                // the width and height attributes of the canvas element to recreate the context.
-                // (NOT the CSS width/height!)
-                instance.canvas_width = canvas_width;
-                instance.canvas_height = canvas_height;
-                instance.device_pixel_ratio = device_pixel_ratio;
+            // Check for canvas resize only when notified by ResizeObserver or window resize.
+            if instance.needs_resize_check {
+                instance.needs_resize_check = false;
+                let canvas_width = instance.canvas.client_width();
+                let canvas_height = instance.canvas.client_height();
+                let device_pixel_ratio = instance.window.device_pixel_ratio(); // Changes via user zooming.
+                if instance.canvas_width != canvas_width
+                    || instance.canvas_height != canvas_height
+                    || (instance.device_pixel_ratio - device_pixel_ratio).abs() >= f64::EPSILON
+                {
+                    // If a canvas resizes, its drawing context will get scaled. You must reset
+                    // the width and height attributes of the canvas element to recreate the context.
+                    // (NOT the CSS width/height!)
+                    instance.canvas_width = canvas_width;
+                    instance.canvas_height = canvas_height;
+                    instance.device_pixel_ratio = device_pixel_ratio;
 
-                // The actual viewport is scaled by DPI, bigger than CSS pixels.
-                let viewport_width = (f64::from(canvas_width) * device_pixel_ratio) as u32;
-                let viewport_height = (f64::from(canvas_height) * device_pixel_ratio) as u32;
+                    // The actual viewport is scaled by DPI, bigger than CSS pixels.
+                    let viewport_width = (f64::from(canvas_width) * device_pixel_ratio) as u32;
+                    let viewport_height = (f64::from(canvas_height) * device_pixel_ratio) as u32;
 
-                new_dimensions = Some((
-                    instance.canvas.clone(),
-                    viewport_width,
-                    viewport_height,
-                    device_pixel_ratio,
-                ));
+                    new_dimensions = Some((
+                        instance.canvas.clone(),
+                        viewport_width,
+                        viewport_height,
+                        device_pixel_ratio,
+                    ));
+                }
             }
 
-            if let Ok(gamepads) = instance.window.navigator().get_gamepads()
+            if instance.has_connected_gamepad
+                && let Ok(gamepads) = instance.window.navigator().get_gamepads()
                 && let Some(gamepad) = gamepads.into_iter().next()
                 && let Ok(gamepad) = gamepad.dyn_into::<WebGamepad>()
             {
@@ -1328,6 +1398,9 @@ impl RuffleInstance {
 
 impl Drop for RuffleInstance {
     fn drop(&mut self) {
+        if let Some((observer, _cb)) = self.resize_observer.take() {
+            observer.disconnect();
+        }
         self.canvas.remove();
 
         // Stop all audio playing from the instance.

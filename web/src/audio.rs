@@ -24,10 +24,18 @@ pub struct WebAudioBackend {
     time: Rc<Cell<f64>>,
     /// For how many seconds were we able to continuously fill the next buffer "at a sufficiently early time".
     probation_elapsed: Rc<Cell<f32>>,
+    /// Whether the ping-pong buffer loop is currently scheduled.
+    is_running: Rc<Cell<bool>>,
+    /// Number of consecutive silent/idle buffers scheduled since the last active sound.
+    idle_buffers_played: Rc<Cell<u32>>,
+    /// Whether playback is explicitly paused via `AudioBackend::pause`.
+    is_paused: bool,
     log_subscriber: Arc<Layered<WASMLayer, Registry>>,
 }
 
 impl WebAudioBackend {
+    /// Stop scheduling silent AudioBufferSourceNodes after this many consecutive empty buffers.
+    const IDLE_BUFFERS_BEFORE_STOP: u32 = 4;
     /// These govern the adaptive buffer size algorithm, all are in number of frames (pairs of samples).
     /// They must all be integer powers of 2 (due to how the algorithm works).
     const INITIAL_BUFFER_SIZE: u32 = 2048; // 46.44 ms at 44.1 kHz
@@ -61,6 +69,9 @@ impl WebAudioBackend {
         let context = AudioContext::new_with_context_options(&opts).into_js_result()?;
         let sample_rate = context.sample_rate();
 
+        let is_running = Rc::new(Cell::new(false));
+        let idle_buffers_played = Rc::new(Cell::new(0));
+
         let mut audio = Self {
             context,
             mixer: AudioMixer::new(2, sample_rate as u32),
@@ -68,18 +79,31 @@ impl WebAudioBackend {
             buffers: Vec::with_capacity(2),
             time: Rc::new(Cell::new(0.0)),
             probation_elapsed: Rc::new(Cell::new(0.0)),
+            is_running,
+            idle_buffers_played,
+            is_paused: false,
             log_subscriber,
         };
 
-        // Create and start the audio buffers.
-        // These buffers ping-pong as the audio stream plays.
+        // Allocate the ping-pong buffers lazily; scheduling only starts when audio becomes active.
         for _ in 0..2 {
             let buffer = Buffer::new(&audio)?;
-            buffer.borrow_mut().play()?;
             audio.buffers.push(buffer);
         }
 
         Ok(audio)
+    }
+
+    fn ensure_started(&self) {
+        if self.is_running.get() || self.is_paused {
+            return;
+        }
+        self.is_running.set(true);
+        self.idle_buffers_played.set(0);
+        self.time.set(self.context.current_time());
+        for buffer in &self.buffers {
+            let _ = buffer.borrow_mut().play();
+        }
     }
 
     /// Returns the JavaScript AudioContext.
@@ -92,11 +116,22 @@ impl AudioBackend for WebAudioBackend {
     impl_audio_mixer_backend!(mixer);
 
     fn play(&mut self) {
+        self.is_paused = false;
         let _ = self.context.resume();
+        if self.mixer.has_active_sounds() {
+            self.ensure_started();
+        }
     }
 
     fn pause(&mut self) {
+        self.is_paused = true;
         let _ = self.context.suspend();
+    }
+
+    fn tick(&mut self) {
+        if self.mixer.has_active_sounds() {
+            self.ensure_started();
+        }
     }
 
     fn position_resolution(&self) -> Option<Duration> {
@@ -122,6 +157,8 @@ struct Buffer {
     on_ended_handler: Closure<dyn FnMut()>,
     time: Rc<Cell<f64>>,
     probation_elapsed: Rc<Cell<f32>>,
+    is_running: Rc<Cell<bool>>,
+    idle_buffers_played: Rc<Cell<u32>>,
     log_subscriber: Arc<Layered<WASMLayer, Registry>>,
 }
 
@@ -141,6 +178,8 @@ impl Buffer {
             on_ended_handler: Closure::new(|| {}),
             time: audio.time.clone(),
             probation_elapsed: audio.probation_elapsed.clone(),
+            is_running: audio.is_running.clone(),
+            idle_buffers_played: audio.idle_buffers_played.clone(),
             log_subscriber: audio.log_subscriber.clone(),
         }));
 
@@ -160,6 +199,20 @@ impl Buffer {
 
     fn play(&mut self) -> Result<(), JsError> {
         let _subscriber = tracing::subscriber::set_default(self.log_subscriber.clone());
+
+        if !self.mixer_proxy.has_active_sounds() {
+            let idle_count = self.idle_buffers_played.get().saturating_add(1);
+            self.idle_buffers_played.set(idle_count);
+            if idle_count >= WebAudioBackend::IDLE_BUFFERS_BEFORE_STOP {
+                // Stop scheduling silent buffers without suspending AudioContext so
+                // `audioContext.state` does not falsely trigger the unmute overlay.
+                self.is_running.set(false);
+                self.audio_node = None;
+                return Ok(());
+            }
+        } else {
+            self.idle_buffers_played.set(0);
+        }
 
         let time_left = self.time.get() - self.context.current_time();
         let mut buffer_timestep =

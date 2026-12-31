@@ -261,6 +261,15 @@ impl AudioMixer {
         }
     }
 
+    /// Returns `true` if there is at least one active sound instance currently playing.
+    pub fn has_active_sounds(&self) -> bool {
+        !self
+            .sound_instances
+            .lock()
+            .expect("Cannot be called reentrant")
+            .is_empty()
+    }
+
     /// Mixes audio into the given `output_buffer`.
     ///
     /// All playing sound instances will be sampled and mixed to fill `output_buffer`.
@@ -734,6 +743,15 @@ pub struct AudioMixerProxy {
 }
 
 impl AudioMixerProxy {
+    /// Returns `true` if there is at least one active sound instance currently playing.
+    pub fn has_active_sounds(&self) -> bool {
+        !self
+            .sound_instances
+            .lock()
+            .expect("Cannot be called reentrant")
+            .is_empty()
+    }
+
     /// Mixes audio into the given `output_buffer`.
     ///
     /// All playing sound instances will be sampled and mixed to fill `output_buffer`.
