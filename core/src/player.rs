@@ -2205,6 +2205,26 @@ impl Player {
         }
     }
 
+    /// Flash applies deferred autosizing after Event.RENDER, including
+    /// hidden and clipped text. Visit only the active state of buttons.
+    fn apply_pending_autosize_bounds(stage: Stage<'_>) {
+        let mut pending_objects: Vec<DisplayObject<'_>> = vec![stage.into()];
+        while let Some(object) = pending_objects.pop() {
+            if let Some(text) = object.as_edit_text() {
+                text.apply_autosize_bounds();
+            } else if let Some(line) = object.as_text_line() {
+                line.fallback().apply_autosize_bounds();
+            }
+            if let Some(container) = object.as_container() {
+                pending_objects.extend(container.iter_render_list());
+            } else if let Some(button) = object.as_avm2_button()
+                && let Some(state) = button.get_state_child(button.state().into())
+            {
+                pending_objects.push(state);
+            }
+        }
+    }
+
     /// Dispatches `Event.RENDER` if `Stage.invalidate()` was called since the
     /// last time it was dispatched.
     fn broadcast_render_if_invalidated(&mut self) -> bool {
@@ -2214,6 +2234,7 @@ impl Player {
             self.update(|context| {
                 let stage = context.stage;
                 stage.broadcast_render(context);
+                Self::apply_pending_autosize_bounds(stage);
             });
         }
 
@@ -2268,23 +2289,7 @@ impl Player {
                 player_runtime: this.player_runtime,
             };
 
-            // Flash applies deferred autosizing after Event.RENDER, including
-            // hidden and clipped text. Visit only the active state of buttons.
-            let mut pending_objects: Vec<DisplayObject<'_>> = vec![stage.into()];
-            while let Some(object) = pending_objects.pop() {
-                if let Some(text) = object.as_edit_text() {
-                    text.apply_autosize_bounds();
-                } else if let Some(line) = object.as_text_line() {
-                    line.fallback().apply_autosize_bounds();
-                }
-                if let Some(container) = object.as_container() {
-                    pending_objects.extend(container.iter_render_list());
-                } else if let Some(button) = object.as_avm2_button()
-                    && let Some(state) = button.get_state_child(button.state().into())
-                {
-                    pending_objects.push(state);
-                }
-            }
+            Self::apply_pending_autosize_bounds(stage);
 
             stage.render_viewport(&mut render_context);
 
