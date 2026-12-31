@@ -32,7 +32,6 @@ package flash.text.engine {
 
         [API("670")]
         public function get totalAscent():Number {
-            stub_getter("flash.text.engine.TextLine", "totalAscent");
             return this.ascent;
         }
 
@@ -40,13 +39,16 @@ package flash.text.engine {
 
         [API("670")]
         public function get totalDescent():Number {
-            stub_getter("flash.text.engine.TextLine", "totalDescent");
             return this.descent;
         }
 
+        [API("670")]
+        public function get totalHeight():Number {
+            return this.totalAscent + this.totalDescent;
+        }
+
         public function get unjustifiedTextWidth():Number {
-            stub_getter("flash.text.engine.TextLine", "unjustifiedTextWidth");
-            return this.specifiedWidth;
+            return this.textWidth;
         }
 
         public native function get textWidth():Number;
@@ -60,73 +62,83 @@ package flash.text.engine {
             return false;
         }
 
-        public function get atomCount():int {
-            stub_getter("flash.text.engine.TextLine", "atomCount");
-            return this.rawTextLength;
-        }
+        public native function get atomCount():int;
 
         public native function get previousLine():TextLine;
         public native function get nextLine():TextLine;
 
         public function getBaselinePosition(baseline:String):Number {
-            stub_method("flash.text.engine.TextLine", "getBaselinePosition");
-            return 0.0;
+            if (baseline == null) {
+                throw new TypeError("Error #2007: Parameter dominantBaseline must be non-null.", 2007);
+            }
+
+            // TODO: Flash also applies baselineZero to the ascent and descent,
+            // the bounds and the rendering of the line, which still use the
+            // roman baseline here.
+            var position:Number = this.romanRelativeBaseline(baseline);
+            return position - this.romanRelativeBaseline(this.getBaselineZero());
+        }
+
+        private native function getBaselineZero():String;
+
+        private function romanRelativeBaseline(baseline:String):Number {
+            switch (baseline) {
+                case TextBaseline.ROMAN:
+                    return 0;
+                case TextBaseline.ASCENT:
+                case TextBaseline.IDEOGRAPHIC_TOP:
+                    return -this.ascent;
+                case TextBaseline.DESCENT:
+                case TextBaseline.IDEOGRAPHIC_BOTTOM:
+                    return this.descent;
+                case TextBaseline.IDEOGRAPHIC_CENTER:
+                    return (this.descent - this.ascent) / 2;
+                default:
+                    throw new ArgumentError("Error #2008: Parameter dominantBaseline must be one of the accepted values.", 2008);
+            }
         }
 
         public native function get hasTabs():Boolean;
 
-        public function getAtomIndexAtPoint(stageX:Number, stageY:Number):int {
-            stub_method("flash.text.engine.TextLine", "getAtomIndexAtPoint");
-            return -1;
-        }
+        public native function getAtomIndexAtPoint(stageX:Number, stageY:Number):int;
 
-        public function getAtomIndexAtCharIndex(charIndex:int):int {
-            stub_method("flash.text.engine.TextLine", "getAtomIndexAtCharIndex");
-            var index:int = charIndex - this.textBlockBeginIndex;
-            if (index < 0 || index >= this.rawTextLength) {
-                return -1;
-            }
-            return index;
-        }
+        public native function getAtomIndexAtCharIndex(charIndex:int):int;
 
         public function getAtomBidiLevel(index:int):int {
+            this.checkAtomIndex(index);
             stub_method("flash.text.engine.TextLine", "getAtomBidiLevel");
             return 0;
         }
 
-        public function getAtomBounds(index:int):Rectangle {
-            stub_method("flash.text.engine.TextLine", "getAtomBounds");
-            return new Rectangle(0, 0, 0, 0);
-        }
+        public native function getAtomBounds(index:int):Rectangle;
 
         public function getAtomCenter(index:int):Number {
-            stub_method("flash.text.engine.TextLine", "getAtomCenter");
-            return 1.0;
+            var bounds:Rectangle = this.getAtomBounds(index);
+            return bounds.x + bounds.width / 2;
         }
 
         public function getAtomGraphic(index:int):DisplayObject {
+            this.checkAtomIndex(index);
             stub_method("flash.text.engine.TextLine", "getAtomGraphic");
             return null;
         }
 
-        public function getAtomTextBlockBeginIndex(index:int):int {
-            stub_method("flash.text.engine.TextLine", "getAtomTextBlockBeginIndex");
-            return 0;
-        }
+        public native function getAtomTextBlockBeginIndex(index:int):int;
 
-        public function getAtomTextBlockEndIndex(index:int):int {
-            stub_method("flash.text.engine.TextLine", "getAtomTextBlockEndIndex");
-            return 0;
-        }
+        public native function getAtomTextBlockEndIndex(index:int):int;
 
         public function getAtomTextRotation(index:int):String {
+            this.checkAtomIndex(index);
             stub_method("flash.text.engine.TextLine", "getAtomTextRotation");
             return TextRotation.ROTATE_0;
         }
 
-        public function getAtomWordBoundaryOnLeft(index:int):Boolean {
-            stub_method("flash.text.engine.TextLine", "getAtomWordBoundaryOnLeft");
-            return false;
+        public native function getAtomWordBoundaryOnLeft(index:int):Boolean;
+
+        internal function checkAtomIndex(index:int):void {
+            if (index < 0 || index >= this.atomCount) {
+                throw new RangeError("Error #2006: The supplied index is out of bounds.", 2006);
+            }
         }
 
         // This function does nothing in Flash Player 32

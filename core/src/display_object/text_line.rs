@@ -11,7 +11,10 @@ use crate::display_object::{
     InteractiveObject, TDisplayObject,
 };
 use crate::events::{ClipEvent, ClipEventResult};
-use crate::fte::TextLineValidity;
+use crate::font::FontLike;
+use crate::fte::{TextBaselineValue, TextLineValidity};
+use crate::html::LayoutContent;
+use crate::string::WStr;
 use crate::tag_utils::SwfMovie;
 use crate::vminterface::Instantiator;
 use core::fmt;
@@ -19,7 +22,9 @@ use gc_arena::barrier::unlock;
 use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
-use std::cell::Cell;
+use ruffle_render::matrix::Matrix;
+use ruffle_render::transform::Transform;
+use std::cell::{Cell, RefCell};
 use swf::{CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
@@ -50,7 +55,17 @@ pub struct TextLineData<'gc> {
 
     specified_width: Cell<f64>,
 
+    /// The `baselineZero` of the block when this line was created. Flash keeps
+    /// using it after the line is released from its block.
+    baseline_zero: Cell<TextBaselineValue>,
+
     raw_text_length: Cell<u32>,
+    /// UTF-16 length of the displayed text (excluding any trailing terminator).
+    display_len: Cell<u32>,
+    /// UTF-16 `(rel_start, rel_end)` range for each atom in this line, relative
+    /// to `begin_index`. Merges surrogate pairs and CRLF terminators into one atom.
+    #[collect(require_static)]
+    atom_spans: RefCell<Vec<(u32, u32)>>,
 
     begin_index: Cell<u32>,
     end_index: Cell<u32>,
@@ -77,7 +92,10 @@ impl<'gc> TextLine<'gc> {
                 text_block: Lock::new(None),
                 hide_block_from_script: Cell::new(false),
                 specified_width: Cell::new(0.0),
+                baseline_zero: Cell::new(TextBaselineValue::Roman),
                 raw_text_length: Cell::new(0),
+                display_len: Cell::new(0),
+                atom_spans: RefCell::new(Vec::new()),
                 begin_index: Cell::new(0),
                 end_index: Cell::new(0),
                 line_index: Cell::new(0),
@@ -93,6 +111,8 @@ impl<'gc> TextLine<'gc> {
         // Reset display object properties
         self.set_x(Twips::ZERO);
         self.set_y(Twips::ZERO);
+        self.0.fallback.set_x(Twips::ZERO);
+        self.0.fallback.set_y(Twips::ZERO);
 
         // Reset text line properties
         self.set_validity(TextLineValidity::Valid, mc);
@@ -100,13 +120,42 @@ impl<'gc> TextLine<'gc> {
         self.set_hide_block_from_script(false);
 
         self.set_specified_width(0.0);
+        self.set_baseline_zero(TextBaselineValue::Roman);
         self.set_raw_text_length(0);
+        self.set_display_len(0);
+        self.0.atom_spans.borrow_mut().clear();
         self.set_begin_index(0);
         self.set_end_index(0);
         self.set_line_index(0);
 
         self.set_previous_line(None, mc);
         self.set_next_line(None, mc);
+    }
+
+    /// Builds atom UTF-16 spans relative to the start of a line.
+    /// Surrogate pairs in displayed text and a trailing terminator (including CRLF)
+    /// are each collapsed into a single atom.
+    pub fn build_atom_spans(raw_text: &WStr, display_len: usize) -> Vec<(u32, u32)> {
+        let clamped_display = display_len.min(raw_text.len());
+        let mut spans = Vec::with_capacity(clamped_display + 1);
+        let mut i = 0;
+        while i < clamped_display {
+            let unit = raw_text.at(i);
+            if (0xD800..=0xDBFF).contains(&unit)
+                && i + 1 < clamped_display
+                && (0xDC00..=0xDFFF).contains(&raw_text.at(i + 1))
+            {
+                spans.push((i as u32, (i + 2) as u32));
+                i += 2;
+            } else {
+                spans.push((i as u32, (i + 1) as u32));
+                i += 1;
+            }
+        }
+        if raw_text.len() > clamped_display {
+            spans.push((clamped_display as u32, raw_text.len() as u32));
+        }
+        spans
     }
 
     /// Release this line from its siblings and the block it's in.
@@ -169,6 +218,165 @@ impl<'gc> TextLine<'gc> {
 
     pub fn fallback(self) -> EditText<'gc> {
         self.0.fallback
+    }
+
+    pub fn baseline_zero(self) -> TextBaselineValue {
+        self.0.baseline_zero.get()
+    }
+
+    pub fn set_baseline_zero(self, value: TextBaselineValue) {
+        self.0.baseline_zero.set(value);
+    }
+
+    pub fn display_len(self) -> u32 {
+        self.0.display_len.get()
+    }
+
+    pub fn set_display_len(self, value: u32) {
+        self.0.display_len.set(value);
+    }
+
+    pub fn set_atom_spans(self, spans: Vec<(u32, u32)>) {
+        *self.0.atom_spans.borrow_mut() = spans;
+    }
+
+    pub fn atom_count(self) -> u32 {
+        self.0.atom_spans.borrow().len() as u32
+    }
+
+    pub fn atom_span(self, index: usize) -> Option<(u32, u32)> {
+        self.0.atom_spans.borrow().get(index).copied()
+    }
+
+    pub fn atom_index_at_char_index(self, char_index: i32) -> i32 {
+        let begin = self.begin_index() as i32;
+        let end = self.end_index() as i32;
+        if char_index < begin || char_index >= end {
+            return -1;
+        }
+        let rel = (char_index - begin) as u32;
+        let spans = self.0.atom_spans.borrow();
+        spans
+            .binary_search_by(|&(s, e)| {
+                if e <= rel {
+                    core::cmp::Ordering::Less
+                } else if rel < s {
+                    core::cmp::Ordering::Greater
+                } else {
+                    core::cmp::Ordering::Equal
+                }
+            })
+            .map_or(-1, |idx| idx as i32)
+    }
+
+    /// Returns the advance width of a space in this line's first text run.
+    pub fn space_advance(self) -> Twips {
+        let layout = self.0.fallback.layout();
+        let text_box = layout.lines().first().and_then(|line| {
+            line.boxes_iter()
+                .find_map(|layout_box| match layout_box.content() {
+                    LayoutContent::Text {
+                        font_set, params, ..
+                    } => Some((*font_set, *params)),
+                    _ => None,
+                })
+        });
+
+        let mut advance = Twips::ZERO;
+        if let Some((font_set, params)) = text_box {
+            font_set.evaluate(WStr::from_units(b" "), params, |_, _, _, space, _| {
+                advance = space;
+            });
+        }
+        advance
+    }
+
+    /// Returns the line-local horizontal bounds `(x_min, x_max)` of `atom_index`
+    /// in Twips, in the TextLine's baseline-origin coordinate space (no gutter).
+    pub fn atom_x_bounds(self, atom_index: usize) -> Option<(Twips, Twips)> {
+        let (rel_start, rel_end) = self.atom_span(atom_index)?;
+        let rel_start_usize = rel_start as usize;
+        let display_len = self.display_len() as usize;
+
+        let fallback = self.0.fallback;
+        let layout = fallback.layout();
+        let line_extent_x = layout.bounds().extent_x().max(layout.text_size().width());
+
+        // Trailing line terminator atom (includes merged CRLF).
+        if rel_start_usize >= display_len {
+            let space_w = self.space_advance();
+            return Some((line_extent_x, line_extent_x + space_w));
+        }
+
+        let Some(line) = layout.lines().first() else {
+            return Some((Twips::ZERO, Twips::ZERO));
+        };
+
+        let full_text = fallback.text();
+
+        // Tab characters are omitted from layout boxes; place them between
+        // the preceding and following boxes so caret/selection align naturally.
+        if full_text.get(rel_start_usize) == Some(0x09) {
+            let mut x_min = Twips::ZERO;
+            let mut x_max = None;
+            for b in line.boxes_iter() {
+                if b.end() <= rel_start_usize {
+                    x_min = b.bounds().extent_x();
+                } else if b.start() > rel_start_usize {
+                    x_max = Some(b.bounds().offset_x());
+                    break;
+                }
+            }
+            let x_max = x_max.unwrap_or_else(|| line_extent_x.max(x_min + self.space_advance()));
+            return Some((x_min, x_max.max(x_min)));
+        }
+
+        // Fast path for single-unit BMP atoms when `char_x_bounds` covers the position.
+        if rel_end - rel_start == 1
+            && let Some(bounds) = line.char_x_bounds(rel_start_usize)
+        {
+            return Some(bounds);
+        }
+
+        // Fallback path for surrogate pairs (e.g., emoji) or boxes containing missing glyphs.
+        let box_index = line.find_box_index_by_position(rel_start_usize)?;
+        let layout_box = line.boxes_iter().nth(box_index)?;
+        let origin_x = layout_box.bounds().origin().x();
+        let target_in_box = rel_start_usize.saturating_sub(layout_box.start());
+
+        if let Some((box_text, _, font_set, params)) = layout_box.as_renderable_text(&full_text) {
+            let mut found = None;
+            let mut last_end = Twips::ZERO;
+            font_set.evaluate(box_text, params, |pos, _, _, advance, x| {
+                if pos == target_in_box {
+                    found = Some((origin_x + x, origin_x + x + advance));
+                }
+                if pos <= target_in_box {
+                    last_end = x + advance;
+                }
+            });
+            if let Some(bounds) = found {
+                return Some(bounds);
+            }
+            return Some((origin_x + last_end, origin_x + last_end));
+        }
+
+        Some((origin_x, origin_x))
+    }
+
+    /// The fallback text field lays out its text below its top edge, inset by
+    /// its gutter, while a `TextLine`'s origin is the start of its baseline.
+    fn fallback_to_local_matrix(self) -> Matrix {
+        let ascent = self
+            .0
+            .fallback
+            .layout()
+            .lines()
+            .first()
+            .map(|line| line.ascent())
+            .unwrap_or_default();
+
+        Matrix::translate(-EditText::GUTTER, -(EditText::GUTTER + ascent))
     }
 
     pub fn validity(self) -> TextLineValidity<'gc> {
@@ -290,11 +498,27 @@ impl<'gc> TDisplayObject<'gc> for TextLine<'gc> {
     fn replace_with(self, _context: &mut UpdateContext<'gc>, _id: CharacterId) {}
 
     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
+        context.transform_stack.push(&Transform {
+            matrix: self.fallback_to_local_matrix(),
+            ..Default::default()
+        });
         self.0.fallback.render_self(context);
+        context.transform_stack.pop();
     }
 
-    fn self_bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
-        self.0.fallback.self_bounds(mode)
+    fn self_bounds(self, _mode: BoundsMode) -> Rectangle<Twips> {
+        let layout = self.0.fallback.layout();
+        let Some(line) = layout.lines().first() else {
+            return Rectangle::default();
+        };
+
+        let x_max = layout.bounds().extent_x().max(layout.text_size().width());
+        Rectangle {
+            x_min: Twips::ZERO,
+            y_min: -line.ascent(),
+            x_max,
+            y_max: layout.text_size().height() - line.ascent(),
+        }
     }
 
     fn hit_test_shape(
@@ -378,5 +602,44 @@ impl<'gc> TInteractiveObject<'gc> for TextLine<'gc> {
 
     fn mouse_cursor(self, _context: &mut UpdateContext<'gc>) -> MouseCursor {
         MouseCursor::Arrow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TextLine;
+    use crate::string::WString;
+
+    #[test]
+    fn build_atom_spans_handles_surrogates_and_terminators() {
+        let bmp = WString::from_utf8("abc");
+        assert_eq!(
+            TextLine::build_atom_spans(&bmp, 3),
+            vec![(0, 1), (1, 2), (2, 3)]
+        );
+
+        let emoji = WString::from_utf8("A\u{1F600}B");
+        assert_eq!(
+            TextLine::build_atom_spans(&emoji, 4),
+            vec![(0, 1), (1, 3), (3, 4)]
+        );
+
+        let crlf = WString::from_utf8("ad\r\n");
+        assert_eq!(
+            TextLine::build_atom_spans(&crlf, 2),
+            vec![(0, 1), (1, 2), (2, 4)]
+        );
+
+        let lf = WString::from_utf8("a\n");
+        assert_eq!(TextLine::build_atom_spans(&lf, 1), vec![(0, 1), (1, 2)]);
+
+        let ps = WString::from_utf8("da\u{2029}");
+        assert_eq!(
+            TextLine::build_atom_spans(&ps, 2),
+            vec![(0, 1), (1, 2), (2, 3)]
+        );
+
+        let empty_lf = WString::from_utf8("\n");
+        assert_eq!(TextLine::build_atom_spans(&empty_lf, 0), vec![(0, 1)]);
     }
 }

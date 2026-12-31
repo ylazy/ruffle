@@ -512,22 +512,29 @@ pub fn do_create_text_line<'gc>(
 
     let subtext = &text[previous_position..next_position];
 
-    fallback.set_text(subtext, activation.context);
+    // Strip trailing mandatory terminators (LF, CR, CRLF, U+2028, U+2029) so
+    // they do not double-break or contribute glyph width in the fallback field.
+    let mut display_len = subtext.len();
+    while display_len > 0 && matches!(subtext.at(display_len - 1), 0x0A | 0x0D | 0x2028 | 0x2029) {
+        display_len -= 1;
+    }
+    let displayed_text = &subtext[..display_len];
+
+    fallback.set_text(displayed_text, activation.context);
 
     let format = spans
         .span(0)
         .expect("Non-empty text should have at least one span")
         .get_text_format();
 
-    apply_format(activation, fallback, format, line_index);
-
-    // FIXME: This needs to use `intrinsic_bounds` to measure the width
-    // of the provided text, and set the width of the EditText to that.
-    // Some games depend on this (e.g. Realm Grinder).
+    apply_format(activation, fallback, format);
 
     text_line.set_text_block(Some(block), activation.gc());
     text_line.set_specified_width(width);
+    text_line.set_baseline_zero(block.baseline_zero());
     text_line.set_raw_text_length(subtext.len() as u32);
+    text_line.set_display_len(display_len as u32);
+    text_line.set_atom_spans(TextLine::build_atom_spans(subtext, display_len));
     text_line.set_begin_index(previous_position as u32);
     text_line.set_end_index(next_position as u32);
     text_line.set_line_index(line_index);
@@ -607,7 +614,12 @@ fn handle_content_element(
             }
         }
         ElementData::Graphic => {
-            // TODO
+            // FP represents a graphic element as U+FDEF in the raw text.
+            all_text.push(0xFDEF);
+            let format = format.ok_or(HandleContentError::NullElementFormat)?;
+            let text_format = format.as_text_format();
+            let span = TextSpan::with_length_and_format(1, &text_format);
+            all_spans.push(span);
         }
         ElementData::Invalid => {
             unreachable!(
@@ -644,7 +656,6 @@ fn apply_format<'gc>(
     activation: &mut Activation<'_, 'gc>,
     edit_text: EditText<'gc>,
     format: TextFormat,
-    line_index: u32,
 ) {
     // TODO: Handle device font/non-device font properly
     edit_text.set_is_device_font(activation.context, false);
@@ -659,7 +670,6 @@ fn apply_format<'gc>(
     edit_text.set_word_wrap(true, activation.context);
 
     let measured_text = edit_text.measure_text(activation.context);
-
-    edit_text.set_height(activation.context, measured_text.1.to_pixels());
-    edit_text.set_y(measured_text.1 * line_index as i32);
+    let height = measured_text.1 + EditText::GUTTER * 2;
+    edit_text.set_height(activation.context, height.to_pixels());
 }
