@@ -1986,8 +1986,9 @@ pub trait TDisplayObject<'gc>:
             parent.invalidate_frame_construction();
         }
 
-        // This object may bring clips with frame scripts to run to where a goto looks for them.
-        if let Some(parent) = parent {
+        // This object may bring clips with frame scripts to run to where a goto looks for them,
+        // and the old parent, which may keep it in its display list, won't be told about it anymore.
+        for parent in [old_parent, parent].into_iter().flatten() {
             parent.invalidate_frame_scripts();
         }
 
