@@ -3797,29 +3797,6 @@ impl EditTextRestrict {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn filter_allowed(restrict: Option<&str>, text: &str) -> String {
-        let restrict = restrict.map(WString::from_utf8);
-        let restrict = EditTextRestrict::from(restrict.as_deref());
-        let filtered = restrict.filter_allowed(&WString::from_utf8(text));
-        filtered.to_utf8_lossy().into_owned()
-    }
-
-    #[test]
-    fn restrict_preserves_newlines() {
-        assert_eq!(filter_allowed(Some("A-Za-z0-9"), "a\r!\nb"), "a\r\nb");
-        assert_eq!(filter_allowed(Some(""), "\rA\n"), "\r\n");
-    }
-
-    #[test]
-    fn restrict_filters_other_control_characters() {
-        assert_eq!(filter_allowed(Some("A-Za-z0-9"), "a\tb\u{7f}c"), "abc");
-    }
-}
-
 #[derive(Debug, Clone)]
 struct EditTextPixelSnapping {
     quality: StageQuality,
@@ -4119,4 +4096,27 @@ fn build_merged_swf_chunks(
     );
 
     chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filter_allowed(restrict: Option<&str>, text: &str) -> String {
+        let restrict = restrict.map(WString::from_utf8);
+        let restrict = EditTextRestrict::from(restrict.as_deref());
+        let filtered = restrict.filter_allowed(&WString::from_utf8(text));
+        filtered.to_utf8_lossy().into_owned()
+    }
+
+    #[test]
+    fn restrict_preserves_newlines() {
+        assert_eq!(filter_allowed(Some("A-Za-z0-9"), "a\r!\nb"), "a\r\nb");
+        assert_eq!(filter_allowed(Some(""), "\rA\n"), "\r\n");
+    }
+
+    #[test]
+    fn restrict_filters_other_control_characters() {
+        assert_eq!(filter_allowed(Some("A-Za-z0-9"), "a\tb\u{7f}c"), "abc");
+    }
 }
