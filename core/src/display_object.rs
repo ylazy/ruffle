@@ -1149,9 +1149,11 @@ pub fn render_base<'gc>(
             if matches!(blend_mode, ExtendedBlendMode::Layer) {
                 let inner = std::mem::take(&mut offscreen_context.commands);
                 if !inner.is_empty() {
-                    offscreen_context
-                        .commands
-                        .blend(inner, RenderBlendMode::Builtin(swf::BlendMode::Layer));
+                    offscreen_context.commands.blend(
+                        inner,
+                        RenderBlendMode::Builtin(swf::BlendMode::Layer),
+                        swf::ColorTransform::IDENTITY,
+                    );
                 }
             }
             offscreen_context.cache_draws.push(BitmapCacheEntry {
