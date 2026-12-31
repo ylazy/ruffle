@@ -688,6 +688,14 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.set_flag(DisplayObjectFlags::FRAME_CONSTRUCTED, value);
     }
 
+    pub fn frame_scripts_idle(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::FRAME_SCRIPTS_IDLE)
+    }
+
+    pub fn set_frame_scripts_idle(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::FRAME_SCRIPTS_IDLE, value);
+    }
+
     pub fn should_skip_next_enter_frame(&self) -> bool {
         self.contains_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME)
     }
@@ -1978,6 +1986,11 @@ pub trait TDisplayObject<'gc>:
             parent.invalidate_frame_construction();
         }
 
+        // This object may bring clips with frame scripts to run to where a goto looks for them.
+        if let Some(parent) = parent {
+            parent.invalidate_frame_scripts();
+        }
+
         if parent_removed {
             if let Some(int) = self.as_interactive() {
                 int.drop_focus(context);
@@ -2508,6 +2521,24 @@ pub trait TDisplayObject<'gc>:
         while let Some(flagged) = object.filter(|object| object.base().frame_constructed()) {
             flagged.base().set_frame_constructed(false);
             object = flagged.parent();
+        }
+    }
+
+    /// Whether this object, or one of its children, may have a frame script (or a queued goto) to run.
+    ///
+    /// A goto runs the frame scripts of the whole stage, and this is what lets it skip
+    /// the parts of the display list where there are none. Objects that can't have any,
+    /// such as shapes, never do; containers that don't keep track of it always may.
+    fn may_have_frame_scripts_to_run(self) -> bool {
+        self.as_container().is_some()
+    }
+
+    /// To be called when this object, or one of its children, may have a frame script
+    /// to run again: makes the next `run_frame_scripts` reach it.
+    #[no_dynamic]
+    fn invalidate_frame_scripts(self) {
+        for object in core::iter::successors(Some(self), |object| object.parent()) {
+            object.base().set_frame_scripts_idle(false);
         }
     }
 
@@ -3179,6 +3210,10 @@ bitflags! {
         /// Whether `construct_frame` has nothing left to do for this object and its children.
         /// It's unset on an object and its ancestors whenever that may have changed.
         const FRAME_CONSTRUCTED       = 1 << 18;
+
+        /// Whether `run_frame_scripts` has nothing to run for this object and its children.
+        /// It's unset on an object and its ancestors whenever that may have changed.
+        const FRAME_SCRIPTS_IDLE      = 1 << 19;
     }
 }
 
