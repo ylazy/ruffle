@@ -1,0 +1,3 @@
+textInput: "a" bubbles=true cancelable=true
+textInput: "B" bubbles=true cancelable=true
+textInput: "!" bubbles=true cancelable=true

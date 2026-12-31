@@ -37,7 +37,9 @@ use crate::display_object::{
 };
 use crate::events::GamepadButton;
 use crate::events::PlayerNotification;
-use crate::events::{ButtonKeyCode, ClipEvent, ClipEventResult, KeyCode, MouseButton, PlayerEvent};
+use crate::events::{
+    ButtonKeyCode, ClipEvent, ClipEventResult, ImeEvent, KeyCode, MouseButton, PlayerEvent,
+};
 use crate::external::{ExternalInterface, ExternalInterfaceProvider, NullFsCommandProvider};
 use crate::external::{FsCommandProvider, Value as ExternalValue};
 use crate::focus_tracker::NavigationDirection;
@@ -1294,15 +1296,53 @@ impl Player {
             }
 
             // KeyPress events take precedence over text input.
-            if !key_press_handled && let Some(text) = context.focus_tracker.get_as_edit_text() {
-                if let InputEvent::TextInput { codepoint } = &event {
-                    text.text_input((*codepoint).to_string(), context);
-                }
-                if let InputEvent::TextControl { code } = &event {
-                    text.text_control_input(*code, context);
-                }
-                if let InputEvent::Ime(ime) = &event {
-                    text.ime(ime.clone(), context);
+            if !key_press_handled {
+                if let Some(text) = context.focus_tracker.get_as_edit_text() {
+                    if let InputEvent::TextInput { codepoint } = &event {
+                        text.text_input((*codepoint).to_string(), context);
+                    }
+                    if let InputEvent::TextControl { code } = &event {
+                        text.text_control_input(*code, context);
+                    }
+                    if let InputEvent::Ime(ime) = &event {
+                        text.ime(ime.clone(), context);
+                    }
+                } else if let Some(focus) = context.focus_tracker.get() {
+                    // When a non-EditText InteractiveObject (e.g., an FTE/TLF Sprite)
+                    // holds focus, Flash Player dispatches typed characters as
+                    // `TextEvent.TEXT_INPUT` to the focused object.
+                    let target = focus.as_displayobject();
+                    if target.movie().is_action_script_3()
+                        && let Some(target_object) = target.object2()
+                    {
+                        let input_text: Option<String> = match &event {
+                            InputEvent::TextInput { codepoint } if !codepoint.is_control() => {
+                                Some((*codepoint).to_string())
+                            }
+                            InputEvent::Ime(ImeEvent::Commit(committed))
+                                if !committed.is_empty() =>
+                            {
+                                Some(committed.clone())
+                            }
+                            _ => None,
+                        };
+                        if let Some(input_text) = input_text {
+                            let mut activation = Avm2Activation::from_nothing(context);
+                            let text = AvmString::new_utf8(activation.gc(), input_text);
+                            let text_evt = Avm2EventObject::text_event(
+                                &mut activation,
+                                "textInput",
+                                text,
+                                true,
+                                true,
+                            );
+                            Avm2::dispatch_event(
+                                activation.context,
+                                text_evt,
+                                target_object.into(),
+                            );
+                        }
+                    }
                 }
             }
 

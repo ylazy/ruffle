@@ -1,0 +1,7 @@
+[
+  { "type": "TextInput", "codepoint": "a" },
+  { "type": "TextInput", "codepoint": "B" },
+  { "type": "TextInput", "codepoint": "\u0008" },
+  { "type": "TextInput", "codepoint": "\u001B" },
+  { "type": "TextInput", "codepoint": "!" }
+]
