@@ -49,6 +49,10 @@ fn validate_add_operation<'gc>(
         return Err(make_error_2024(activation));
     }
 
+    if proposed_index > ctr.num_children() {
+        return Err(make_error_2006(activation, Error2006Type::RangeError));
+    }
+
     let mut checking_parent = Some(new_parent);
 
     while let Some(tp) = checking_parent {
@@ -57,10 +61,6 @@ fn validate_add_operation<'gc>(
         }
 
         checking_parent = tp.parent();
-    }
-
-    if proposed_index > ctr.num_children() {
-        return Err(make_error_2006(activation, Error2006Type::RangeError));
     }
 
     Ok(())
@@ -160,7 +160,7 @@ pub fn get_child_by_name<'gc>(
         .as_display_object()
         .and_then(|this| this.as_container())
     {
-        let name = args.get_string(activation, 0);
+        let name = args.get_string_non_null(activation, 0, "name")?;
         if let Some(child) = dobj.child_by_name(&name, true) {
             return Ok(child.object2_or_null());
         } else {
@@ -353,11 +353,15 @@ pub fn remove_children<'gc>(
         let from = args.get_i32(0);
         let to = args.get_i32(1);
 
+        if from < 0 {
+            return Err(make_error_2006(activation, Error2006Type::RangeError));
+        }
+
         // Flash special-cases `to==i32::MAX` to not throw an error,
-        // even if `from` is not in range
+        // even if `from` is past the last child
         // https://github.com/ruffle-rs/ruffle/issues/11382
 
-        if (from >= ctr.num_children() as i32 || from < 0) && to != i32::MAX {
+        if from >= ctr.num_children() as i32 && to != i32::MAX {
             return Err(make_error_2006(activation, Error2006Type::RangeError));
         }
 
@@ -396,12 +400,18 @@ pub fn set_child_index<'gc>(
 ) -> Result<Value<'gc>, Error<'gc>> {
     let this = this.as_object().unwrap();
 
-    if let Some(parent) = this.as_display_object() {
+    if let Some(parent) = this.as_display_object()
+        && let Some(ctr) = parent.as_container()
+    {
         let child = args
             .get_object(activation, 0, "child")?
             .as_display_object()
             .expect("Child must be a display object");
         let target_index = args.get_u32(1) as usize;
+
+        if target_index >= ctr.num_children() {
+            return Err(make_error_2006(activation, Error2006Type::RangeError));
+        }
 
         let child_parent = child.parent();
         if child_parent.is_none_or(|child_parent| !DisplayObject::ptr_eq(child_parent, parent)) {

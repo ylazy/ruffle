@@ -2578,19 +2578,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     .extend_pairs(vars.iter())
                     .finish();
 
-                match method {
-                    NavigationMethod::Get if !url.contains(b'?') => {
-                        Request::get(format!("{url}?{qstring}"))
-                    }
-                    NavigationMethod::Get => Request::get(format!("{url}&{qstring}")),
-                    NavigationMethod::Post => Request::post(
-                        url.to_utf8_lossy().into_owned(),
-                        Some((
-                            qstring.as_bytes().to_owned(),
-                            "application/x-www-form-urlencoded".to_string(),
-                        )),
-                    ),
-                }
+                form_request(&url, &qstring, method)
             }
             None => Request::get(url.to_utf8_lossy().into_owned()),
         }
@@ -2802,11 +2790,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     ) -> Result<Option<(Object<'gc>, &'s WStr)>, Error<'gc>> {
         // Find the right-most : or . in the path.
         // If we have one, we must resolve as a target path.
-        if let Some(separator) = path.rfind(b":.".as_ref()) {
+        if let Some((path, var_name)) = path.rsplit_once(b":.".as_ref()) {
             // We have a . or :, so this is a path to an object plus a variable name.
             // We resolve it directly on the targeted object.
-            let (path, var_name) = (&path[..separator], &path[separator + 1..]);
-
             for scope in Scope::ancestors(self.scope()) {
                 let avm1_root = start.avm1_root();
 
@@ -2860,11 +2846,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         // Find the right-most : or . in the path.
         // If we have one, we must resolve as a target path.
-        if let Some(separator) = path.rfind(variable_separator) {
+        if let Some((path, var_name)) = path.rsplit_once(variable_separator) {
             // We have a . or :, so this is a path to an object plus a variable name.
             // We resolve it directly on the targeted object.
-            let (path, var_name) = (&path[..separator], &path[separator + 1..]);
-
             if path.is_empty() {
                 return Ok(CallableValue::UnCallable(Value::Undefined));
             }
@@ -2947,13 +2931,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         // Find the right-most : or . in the path.
         // If we have one, we must resolve as a target path.
-        let separator = path.rfind(b":.".as_ref());
-
-        if let Some(sep) = separator {
+        if let Some((path, var_name)) = path.rsplit_once(b":.".as_ref()) {
             // We have a . or :, so this is a path to an object plus a variable name.
             // We resolve it directly on the targeted object.
-            let (path, var_name) = (&path[..sep], &path[sep + 1..]);
-
             for scope in Scope::ancestors(self.scope()) {
                 let avm1_root = start.avm1_root();
 
@@ -3197,5 +3177,20 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         self.set_scope(Scope::new_target_scope(self.scope(), clip_obj, self.gc()));
         Ok(FrameControl::Continue)
+    }
+}
+
+/// Construct a request that sends `qstring` as form data in the request body or URL.
+pub fn form_request(url: &WStr, qstring: &str, method: NavigationMethod) -> Request {
+    match method {
+        NavigationMethod::Get if !url.contains(b'?') => Request::get(format!("{url}?{qstring}")),
+        NavigationMethod::Get => Request::get(format!("{url}&{qstring}")),
+        NavigationMethod::Post => Request::post(
+            url.to_utf8_lossy().into_owned(),
+            Some((
+                qstring.as_bytes().to_owned(),
+                "application/x-www-form-urlencoded".to_string(),
+            )),
+        ),
     }
 }
