@@ -640,11 +640,20 @@ impl Player {
         self.update_net_connections();
         self.update_workers();
         self.update_timers(dt);
-        let has_active_streams =
-            self.enter_arena(|_, gc_root, _| gc_root.stream_manager.has_active_streams());
-        if has_active_streams {
+        let (has_active_streams, has_avm2_sounds) = self.enter_arena(|_, gc_root, _| {
+            (
+                gc_root.stream_manager.has_active_streams(),
+                gc_root.audio_manager.has_avm2_sounds(),
+            )
+        });
+        if has_active_streams || has_avm2_sounds {
             self.update(|context| {
-                StreamManager::tick(context, dt);
+                if has_active_streams {
+                    StreamManager::tick(context, dt);
+                }
+                if has_avm2_sounds {
+                    AudioManager::update_sample_generators(context, dt);
+                }
             });
         }
         self.audio.tick();
