@@ -982,6 +982,7 @@ impl<'gc> EditText<'gc> {
             autosize_bounds.set_height(height);
         }
         self.0.autosize_lazy_bounds.set(Some(autosize_bounds));
+        crate::display_object::bump_pending_autosize();
         self.invalidate_cached_bitmap();
     }
 

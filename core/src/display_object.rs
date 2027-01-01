@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use swf::{CharacterId, Color, ColorTransform, Fixed8, Fixed16, Point, Rectangle, Twips};
 
 static VISUAL_DIRTY_GENERATION: AtomicU64 = AtomicU64::new(1);
+static PENDING_AUTOSIZE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Marks the display list / visual output as potentially changed so the next frame renders.
 #[inline]
@@ -42,6 +43,18 @@ pub(crate) fn bump_visual_dirty() {
 #[inline]
 pub(crate) fn visual_dirty_generation() -> u64 {
     VISUAL_DIRTY_GENERATION.load(Ordering::Relaxed)
+}
+
+/// Marks that an `EditText` queued deferred autosize bounds awaiting application.
+#[inline]
+pub(crate) fn bump_pending_autosize() {
+    PENDING_AUTOSIZE_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Returns a monotonically increasing generation counter for deferred autosize bounds.
+#[inline]
+pub(crate) fn pending_autosize_generation() -> u64 {
+    PENDING_AUTOSIZE_GENERATION.load(Ordering::Relaxed)
 }
 
 mod avm1_button;

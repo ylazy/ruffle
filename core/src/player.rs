@@ -349,6 +349,7 @@ pub struct Player {
     run_state: RunState,
     needs_render: bool,
     last_rendered_visual_gen: u64,
+    last_autosize_applied_gen: u64,
     last_mouse_pick_visual_gen: u64,
     last_caret_blink_visible: Option<bool>,
     mouse_state_dirty: bool,
@@ -2243,8 +2244,14 @@ impl Player {
             self.update(|context| {
                 let stage = context.stage;
                 stage.broadcast_render(context);
-                Self::apply_pending_autosize_bounds(stage);
             });
+            let pending_gen = crate::display_object::pending_autosize_generation();
+            if pending_gen != self.last_autosize_applied_gen {
+                self.enter_arena(|_, gc_root, _| {
+                    Self::apply_pending_autosize_bounds(gc_root.stage);
+                });
+                self.last_autosize_applied_gen = pending_gen;
+            }
         }
 
         invalidated
@@ -2299,7 +2306,11 @@ impl Player {
                 scale9_stack: Vec::new(),
             };
 
-            Self::apply_pending_autosize_bounds(stage);
+            let pending_gen = crate::display_object::pending_autosize_generation();
+            if pending_gen != this.last_autosize_applied_gen {
+                Self::apply_pending_autosize_bounds(stage);
+                this.last_autosize_applied_gen = pending_gen;
+            }
 
             stage.render_viewport(&mut render_context);
 
@@ -3406,6 +3417,7 @@ impl PlayerBuilder {
                 },
                 needs_render: true,
                 last_rendered_visual_gen: 0,
+                last_autosize_applied_gen: 0,
                 last_mouse_pick_visual_gen: 0,
                 last_caret_blink_visible: None,
                 mouse_state_dirty: true,
