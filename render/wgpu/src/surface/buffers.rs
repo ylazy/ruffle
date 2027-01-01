@@ -1,8 +1,10 @@
 use crate::buffer_builder::{BufferBuilder, BufferFull};
-use crate::descriptors::{Descriptors, Quad};
+use crate::descriptors::{Descriptors, MAX_BATCHED_QUADS, Quad};
 use crate::{PosColorVertex, PosUvVertex, PosVertex, Transforms};
+use ruffle_render::matrix::Matrix;
 use ruffle_render::transform::Transform;
 use std::ops::Range;
+use swf::ColorTransform;
 use wgpu::util::StagingBelt;
 
 // [NA] The higher this value is, the more memory we'll reserve - ideally we can dynamically allocate this
@@ -69,6 +71,7 @@ impl ChunkBuffers {
 #[derive(Clone, Debug)]
 pub enum DrawVertices<'a> {
     CustomPosUvQuad(&'a [u8]),
+    BatchedPosUvQuad(&'a [u8]),
     PosUvQuad,
     PosColorQuad,
     PosQuad,
@@ -89,6 +92,26 @@ pub struct DrawOffsets {
     pub vertices: Range<wgpu::BufferAddress>,
     pub indices: Range<u32>,
     pub instances: Range<u32>,
+    pub batched_quad: bool,
+}
+
+fn try_merge_batched_quad_ranges(
+    self_vertices: &mut Range<wgpu::BufferAddress>,
+    self_indices: &mut Range<u32>,
+    other_vertices: &Range<wgpu::BufferAddress>,
+    other_indices: &Range<u32>,
+) -> bool {
+    if self_vertices.end == other_vertices.start
+        && self_indices.start == 0
+        && *other_indices == (0..6)
+        && self_indices.end + 6 <= MAX_BATCHED_QUADS * 6
+    {
+        self_vertices.end = other_vertices.end;
+        self_indices.end += 6;
+        true
+    } else {
+        false
+    }
 }
 
 impl DrawOffsets {
@@ -98,9 +121,26 @@ impl DrawOffsets {
             && self.vertices == other.vertices
             && self.indices == other.indices
             && self.instances.end == other.instances.start
+            && self.batched_quad == other.batched_quad
         {
             // It's the same exact draw and contiguous instances, let's just engulf the instances
             self.instances.end = other.instances.end;
+            return true;
+        }
+
+        if self.batched_quad
+            && other.batched_quad
+            && self.vertex_buffer.is_none()
+            && other.vertex_buffer.is_none()
+            && self.index_buffer == other.index_buffer
+            && self.instances == other.instances
+            && try_merge_batched_quad_ranges(
+                &mut self.vertices,
+                &mut self.indices,
+                &other.vertices,
+                &other.indices,
+            )
+        {
             return true;
         }
 
@@ -115,6 +155,7 @@ pub struct ChunkBufferBuilder {
     quad_pos_vertices: Range<wgpu::BufferAddress>,
     quad_pos_color_vertices: Range<wgpu::BufferAddress>,
     quad_pos_uv_vertices: Range<wgpu::BufferAddress>,
+    last_identity_transform: Option<(ColorTransform, u64, u32)>,
 }
 
 impl ChunkBufferBuilder {
@@ -187,7 +228,31 @@ impl ChunkBufferBuilder {
             quad_pos_vertices,
             quad_pos_color_vertices,
             quad_pos_uv_vertices,
+            last_identity_transform: None,
         }
+    }
+
+    pub fn add_or_reuse_identity_transform(
+        &mut self,
+        color_transform: ColorTransform,
+        tz: f64,
+    ) -> Result<u32, BufferFull> {
+        let tz_bits = tz.to_bits();
+        if let Some((prev_ct, prev_tz_bits, idx)) = self.last_identity_transform
+            && prev_ct == color_transform
+            && prev_tz_bits == tz_bits
+        {
+            return Ok(idx);
+        }
+        let transform = Transform {
+            matrix: Matrix::IDENTITY,
+            color_transform,
+            perspective_projection: None,
+            tz,
+        };
+        let idx = self.add_transform(&transform)?;
+        self.last_identity_transform = Some((color_transform, tz_bits, idx));
+        Ok(idx)
     }
 
     pub fn add_transform(&mut self, transform: &Transform) -> Result<u32, BufferFull> {
@@ -227,6 +292,18 @@ impl ChunkBufferBuilder {
                     .map_err(|_| (BufferFull, vertices))?,
                 indices: quad.indices_quad.clone(),
                 instances,
+                batched_quad: false,
+            },
+            DrawVertices::BatchedPosUvQuad(vertex_bytes) => DrawOffsets {
+                vertex_buffer: None,
+                index_buffer: quad.batch_quad_index_buffer.clone(),
+                vertices: self
+                    .vertices
+                    .add(vertex_bytes)
+                    .map_err(|_| (BufferFull, vertices))?,
+                indices: 0..6,
+                instances,
+                batched_quad: true,
             },
             DrawVertices::PosQuad => DrawOffsets {
                 vertex_buffer: None,
@@ -234,6 +311,7 @@ impl ChunkBufferBuilder {
                 vertices: self.quad_pos_vertices.clone(),
                 indices: quad.indices_quad.clone(),
                 instances,
+                batched_quad: false,
             },
             DrawVertices::PosColorQuad => DrawOffsets {
                 vertex_buffer: None,
@@ -241,6 +319,7 @@ impl ChunkBufferBuilder {
                 vertices: self.quad_pos_color_vertices.clone(),
                 indices: quad.indices_quad.clone(),
                 instances,
+                batched_quad: false,
             },
             DrawVertices::PosUvQuad => DrawOffsets {
                 vertex_buffer: None,
@@ -248,6 +327,7 @@ impl ChunkBufferBuilder {
                 vertices: self.quad_pos_uv_vertices.clone(),
                 indices: quad.indices_quad.clone(),
                 instances,
+                batched_quad: false,
             },
             DrawVertices::Line => DrawOffsets {
                 vertex_buffer: None,
@@ -255,6 +335,7 @@ impl ChunkBufferBuilder {
                 vertices: self.quad_pos_color_vertices.clone(),
                 indices: quad.indices_line.clone(),
                 instances,
+                batched_quad: false,
             },
             DrawVertices::RectLine => DrawOffsets {
                 vertex_buffer: None,
@@ -262,6 +343,7 @@ impl ChunkBufferBuilder {
                 vertices: self.quad_pos_color_vertices.clone(),
                 indices: quad.indices_line_rect.clone(),
                 instances,
+                batched_quad: false,
             },
             DrawVertices::CustomBuffers {
                 vertex_buffer,
@@ -274,6 +356,7 @@ impl ChunkBufferBuilder {
                 vertices: vertex_range,
                 indices,
                 instances,
+                batched_quad: false,
             },
         })
     }
@@ -290,5 +373,59 @@ impl ChunkBufferBuilder {
         chunk_buffers.ensure_vertex_buffer_fit(device, self.vertices.len() as u64);
         self.vertices
             .copy_to(staging_belt, draw_encoder, &chunk_buffers.vertex_buffer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_quads_merge_when_contiguous() {
+        let mut v = 0..80;
+        let mut i = 0..6;
+        assert!(try_merge_batched_quad_ranges(
+            &mut v,
+            &mut i,
+            &(80..160),
+            &(0..6)
+        ));
+        assert_eq!(v, 0..160);
+        assert_eq!(i, 0..12);
+        assert!(try_merge_batched_quad_ranges(
+            &mut v,
+            &mut i,
+            &(160..240),
+            &(0..6)
+        ));
+        assert_eq!(v, 0..240);
+        assert_eq!(i, 0..18);
+    }
+
+    #[test]
+    fn batched_quads_reject_non_contiguous_vertices() {
+        let mut v = 0..80;
+        let mut i = 0..6;
+        assert!(!try_merge_batched_quad_ranges(
+            &mut v,
+            &mut i,
+            &(160..240),
+            &(0..6)
+        ));
+        assert_eq!(v, 0..80);
+        assert_eq!(i, 0..6);
+    }
+
+    #[test]
+    fn batched_quads_stop_at_max_capacity() {
+        let mut v = 0..80;
+        let mut i = 0..(MAX_BATCHED_QUADS * 6);
+        assert!(!try_merge_batched_quad_ranges(
+            &mut v,
+            &mut i,
+            &(80..160),
+            &(0..6)
+        ));
+        assert_eq!(i, 0..(MAX_BATCHED_QUADS * 6));
     }
 }

@@ -15,7 +15,7 @@ pub use font_like::{EvalParameters, FontLike, GlyphResolution};
 pub use font_renderer::FontRenderer;
 pub use font_renderer::FontRendererGlyphSource;
 pub use font_set::FontSet;
-pub use glyph::Glyph;
+pub use glyph::{Glyph, GlyphRenderData};
 pub use rasterizer::{CachedGlyph, EmbeddedGlyphCache};
 pub use text_render_settings::TextRenderSettings;
 
@@ -579,39 +579,25 @@ impl<'gc> Font<'gc> {
                 let Some(glyph_id) = skrifa_font.charmap().map_unicode(character) else {
                     return CachedGlyph::Empty;
                 };
-                let scaler = cache.get_or_create_scaler(self.0.id, ppem_q, skrifa_font);
-                let Some(outline) = scaler.outline(glyph_id) else {
-                    return CachedGlyph::Empty;
-                };
-                let mut rasterizer = rasterizer::AnalyticalRasterizer::new();
-                let mut adapter = rasterizer::SkrifaPathAdapter {
-                    rasterizer: &mut rasterizer,
+                cache.rasterize_skrifa(
+                    self.0.id,
+                    ppem_q,
+                    skrifa_font,
+                    glyph_id,
                     subpixel_dx,
-                };
-                if outline
-                    .draw(skrifa::DrawMemory::Scratch, &mut adapter)
-                    .is_err()
-                {
-                    return CachedGlyph::FallbackVector;
-                }
-                match rasterizer.finish(thickness) {
-                    Ok(Some((bitmap, ox, oy))) => cache.pack_bitmap(bitmap, ox, oy),
-                    Ok(None) => CachedGlyph::Empty,
-                    Err(()) => CachedGlyph::FallbackVector,
-                }
+                    thickness,
+                )
             }
             GlyphSource::Memory { metrics, .. } => {
                 if metrics.scale <= 0.0 {
                     return CachedGlyph::FallbackVector;
                 }
                 let scale = ppem_quantized / metrics.scale;
-                match glyph.with_swf_shape(|shape| {
-                    rasterizer::rasterize_swf_glyph(shape, scale, subpixel_dx, thickness)
-                }) {
-                    Some(Ok(Some((bitmap, ox, oy)))) => cache.pack_bitmap(bitmap, ox, oy),
-                    Some(Ok(None)) => CachedGlyph::Empty,
-                    _ => CachedGlyph::FallbackVector,
-                }
+                glyph
+                    .with_swf_shape(|shape| {
+                        cache.rasterize_swf(shape, scale, subpixel_dx, thickness)
+                    })
+                    .unwrap_or(CachedGlyph::FallbackVector)
             }
             GlyphSource::ExternalRenderer(_) | GlyphSource::Empty => CachedGlyph::FallbackVector,
         }

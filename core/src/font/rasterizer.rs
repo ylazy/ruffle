@@ -10,6 +10,8 @@ const MAX_GLYPH_DIM_PX: u32 = 512;
 const MAX_CACHE_ENTRIES: usize = 8192;
 const MAX_SCALER_ENTRIES: usize = 64;
 
+type RasterizeResult = Result<Option<(Bitmap<'static>, i32, i32)>, ()>;
+
 /// A directed flattened line segment in Y-down pixel space relative to baseline `(0, 0)`.
 #[derive(Copy, Clone, Debug)]
 struct Segment {
@@ -33,9 +35,15 @@ pub struct AnalyticalRasterizer {
 }
 
 impl AnalyticalRasterizer {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_segments(Vec::new())
+    }
+
+    fn with_segments(mut segments: Vec<Segment>) -> Self {
+        segments.clear();
         Self {
-            segments: Vec::new(),
+            segments,
             cur_x: 0.0,
             cur_y: 0.0,
             start_x: 0.0,
@@ -166,10 +174,21 @@ impl AnalyticalRasterizer {
     /// Returns `Ok(None)` when the glyph has no visible ink (empty/whitespace),
     /// `Err(())` when bounds exceed safety limits or contain non-finite coordinates,
     /// or `Ok(Some((bitmap, offset_x, offset_y)))` with premultiplied white RGBA coverage.
-    pub fn finish(mut self, thickness: f32) -> Result<Option<(Bitmap<'static>, i32, i32)>, ()> {
+    #[cfg(test)]
+    pub fn finish(self, thickness: f32) -> RasterizeResult {
+        let mut coverage = Vec::new();
+        let (result, _) = self.finish_reusing(thickness, &mut coverage);
+        result
+    }
+
+    fn finish_reusing(
+        mut self,
+        thickness: f32,
+        buf: &mut Vec<f32>,
+    ) -> (RasterizeResult, Vec<Segment>) {
         self.close();
         if self.segments.is_empty() {
-            return Ok(None);
+            return (Ok(None), self.segments);
         }
 
         let mut min_x = f32::INFINITY;
@@ -183,7 +202,7 @@ impl AnalyticalRasterizer {
                 || !seg.x1.is_finite()
                 || !seg.y1.is_finite()
             {
-                return Err(());
+                return (Err(()), self.segments);
             }
             min_x = min_x.min(seg.x0).min(seg.x1);
             min_y = min_y.min(seg.y0).min(seg.y1);
@@ -192,7 +211,7 @@ impl AnalyticalRasterizer {
         }
 
         if min_x >= max_x || min_y >= max_y {
-            return Ok(None);
+            return (Ok(None), self.segments);
         }
 
         let x0 = min_x.floor() as i32;
@@ -203,15 +222,17 @@ impl AnalyticalRasterizer {
         let width = (x1 - x0) as u32;
         let height = (y1 - y0) as u32;
         if width == 0 || height == 0 {
-            return Ok(None);
+            return (Ok(None), self.segments);
         }
         if width > MAX_GLYPH_DIM_PX || height > MAX_GLYPH_DIM_PX {
-            return Err(());
+            return (Err(()), self.segments);
         }
 
         let width_f = width as f32;
         let stride = width as usize + 1;
-        let mut buf = vec![0.0_f32; stride * height as usize];
+        let buf_len = stride * height as usize;
+        buf.clear();
+        buf.resize(buf_len, 0.0_f32);
         let ox = x0 as f32;
         let oy = y0 as f32;
 
@@ -327,14 +348,17 @@ impl AnalyticalRasterizer {
         }
 
         if !any_ink {
-            return Ok(None);
+            return (Ok(None), self.segments);
         }
 
-        Ok(Some((
-            Bitmap::new(width, height, BitmapFormat::Rgba, pixels),
-            x0,
-            y0,
-        )))
+        (
+            Ok(Some((
+                Bitmap::new(width, height, BitmapFormat::Rgba, pixels),
+                x0,
+                y0,
+            ))),
+            self.segments,
+        )
     }
 }
 
@@ -380,14 +404,16 @@ impl skrifa::PathSink for SkrifaPathAdapter<'_> {
 }
 
 /// Rasterizes an SWF `DefineFont2`/`3` glyph shape (Y-down EM twips) to an analytical-AA bitmap.
-pub fn rasterize_swf_glyph(
+fn rasterize_swf_glyph_reusing(
     shape: &swf::Shape,
     em_twip_to_screen_px: f32,
     subpixel_dx: f32,
     thickness: f32,
-) -> Result<Option<(Bitmap<'static>, i32, i32)>, ()> {
+    segments: Vec<Segment>,
+    coverage: &mut Vec<f32>,
+) -> (RasterizeResult, Vec<Segment>) {
     let distilled = DistilledShape::from(shape);
-    let mut rasterizer = AnalyticalRasterizer::new();
+    let mut rasterizer = AnalyticalRasterizer::with_segments(segments);
 
     for path in distilled.paths {
         if let DrawPath::Fill { commands, .. } = path {
@@ -433,7 +459,7 @@ pub fn rasterize_swf_glyph(
         }
     }
 
-    rasterizer.finish(thickness)
+    rasterizer.finish_reusing(thickness, coverage)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -469,6 +495,8 @@ pub struct EmbeddedGlyphCache {
     atlases: FontAtlases,
     entries: FnvHashMap<GlyphCacheKey, CacheEntry>,
     scalers: FnvHashMap<(u64, u16), skrifa::ScalerFont>,
+    scratch_segments: Vec<Segment>,
+    scratch_coverage: Vec<f32>,
     tick: u64,
 }
 
@@ -494,7 +522,71 @@ impl EmbeddedGlyphCache {
             atlases: FontAtlases::new(),
             entries: FnvHashMap::default(),
             scalers: FnvHashMap::default(),
+            scratch_segments: Vec::new(),
+            scratch_coverage: Vec::new(),
             tick: 0,
+        }
+    }
+
+    pub(crate) fn rasterize_skrifa(
+        &mut self,
+        font_id: u64,
+        ppem_q: u16,
+        skrifa_font: &skrifa::Font,
+        glyph_id: skrifa::GlyphId,
+        subpixel_dx: f32,
+        thickness: f32,
+    ) -> CachedGlyph {
+        let mut rasterizer =
+            AnalyticalRasterizer::with_segments(std::mem::take(&mut self.scratch_segments));
+        let draw_ok = {
+            let scaler = self.get_or_create_scaler(font_id, ppem_q, skrifa_font);
+            let Some(outline) = scaler.outline(glyph_id) else {
+                self.scratch_segments = rasterizer.segments;
+                return CachedGlyph::Empty;
+            };
+            let mut adapter = SkrifaPathAdapter {
+                rasterizer: &mut rasterizer,
+                subpixel_dx,
+            };
+            outline
+                .draw(skrifa::DrawMemory::Scratch, &mut adapter)
+                .is_ok()
+        };
+        if !draw_ok {
+            self.scratch_segments = rasterizer.segments;
+            return CachedGlyph::FallbackVector;
+        }
+        let (res, segs) = rasterizer.finish_reusing(thickness, &mut self.scratch_coverage);
+        self.scratch_segments = segs;
+        match res {
+            Ok(Some((bitmap, ox, oy))) => self.pack_bitmap(bitmap, ox, oy),
+            Ok(None) => CachedGlyph::Empty,
+            Err(()) => CachedGlyph::FallbackVector,
+        }
+    }
+
+    pub(crate) fn rasterize_swf(
+        &mut self,
+        shape: &swf::Shape,
+        scale: f32,
+        subpixel_dx: f32,
+        thickness: f32,
+    ) -> CachedGlyph {
+        let segs = std::mem::take(&mut self.scratch_segments);
+        let (res, segs) = rasterize_swf_glyph_reusing(
+            shape,
+            scale,
+            subpixel_dx,
+            thickness,
+            segs,
+            &mut self.scratch_coverage,
+        );
+        self.scratch_segments = segs;
+        match res {
+            Ok(Some((bitmap, ox, oy))) => self.pack_bitmap(bitmap, ox, oy),
+            Ok(None) => CachedGlyph::Empty,
+            Err(()) => CachedGlyph::FallbackVector,
         }
     }
 

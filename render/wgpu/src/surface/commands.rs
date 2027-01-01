@@ -197,6 +197,56 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             }
         }
     }
+
+    fn add_batched_quad_to_current(
+        &mut self,
+        color_transform: ColorTransform,
+        tz: f64,
+        vertex_bytes: &[u8],
+        command_builder: impl FnOnce(DrawOffsets) -> DrawCommand,
+    ) {
+        let result = self
+            .chunk_buffer_builder
+            .add_or_reuse_identity_transform(color_transform, tz)
+            .and_then(|instance| {
+                self.chunk_buffer_builder
+                    .add_draw(
+                        &self.descriptors.quad,
+                        instance,
+                        DrawVertices::BatchedPosUvQuad(vertex_bytes),
+                    )
+                    .map_err(|(e, _)| e)
+            });
+
+        match result {
+            Ok(offsets) => {
+                self.push_command(command_builder(offsets));
+            }
+            Err(_) => {
+                self.result.push(Chunk::Draw {
+                    chunk: mem::take(&mut self.current),
+                    needs_stencil: self.needs_stencil,
+                    chunk_buffer_builder: mem::replace(
+                        &mut self.chunk_buffer_builder,
+                        ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
+                    ),
+                });
+                let new_instance = self
+                    .chunk_buffer_builder
+                    .add_or_reuse_identity_transform(color_transform, tz)
+                    .expect("Buffer must be able to fit a new transform, it was just emptied");
+                let offsets = self
+                    .chunk_buffer_builder
+                    .add_draw(
+                        &self.descriptors.quad,
+                        new_instance,
+                        DrawVertices::BatchedPosUvQuad(vertex_bytes),
+                    )
+                    .expect("Buffer must be able to fit a new thing, it was just emptied");
+                self.push_command(command_builder(offsets));
+            }
+        }
+    }
 }
 
 impl CommandHandler for WgpuCommandHandler<'_, '_> {
@@ -386,18 +436,36 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 region.y_min as f32 / texture_height as f32,
                 region.y_max as f32 / texture_height as f32,
             );
-            let vertices = &[
-                PosUvVertex::new(0.0, 0.0, u0, v0, 1.0),
-                PosUvVertex::new(1.0, 0.0, u1, v0, 1.0),
-                PosUvVertex::new(1.0, 1.0, u1, v1, 1.0),
-                PosUvVertex::new(0.0, 1.0, u0, v1, 1.0),
-            ];
-            self.add_to_current(
-                &transform,
-                &mut None,
-                DrawVertices::CustomPosUvQuad(bytemuck::cast_slice(vertices)),
-                command_builder,
-            );
+            if transform.perspective_projection.is_none() {
+                let m = transform.matrix;
+                let tx = m.tx.to_pixels() as f32;
+                let ty = m.ty.to_pixels() as f32;
+                let vertices = [
+                    PosUvVertex::new(tx, ty, u0, v0, 1.0),
+                    PosUvVertex::new(m.a + tx, m.b + ty, u1, v0, 1.0),
+                    PosUvVertex::new(m.a + m.c + tx, m.b + m.d + ty, u1, v1, 1.0),
+                    PosUvVertex::new(m.c + tx, m.d + ty, u0, v1, 1.0),
+                ];
+                self.add_batched_quad_to_current(
+                    transform.color_transform,
+                    transform.tz,
+                    bytemuck::cast_slice(&vertices),
+                    command_builder,
+                );
+            } else {
+                let vertices = &[
+                    PosUvVertex::new(0.0, 0.0, u0, v0, 1.0),
+                    PosUvVertex::new(1.0, 0.0, u1, v0, 1.0),
+                    PosUvVertex::new(1.0, 1.0, u1, v1, 1.0),
+                    PosUvVertex::new(0.0, 1.0, u0, v1, 1.0),
+                ];
+                self.add_to_current(
+                    &transform,
+                    &mut None,
+                    DrawVertices::CustomPosUvQuad(bytemuck::cast_slice(vertices)),
+                    command_builder,
+                );
+            }
         };
     }
 

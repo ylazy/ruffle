@@ -148,6 +148,8 @@ impl Descriptors {
     }
 }
 
+pub const MAX_BATCHED_QUADS: u32 = 2048;
+
 pub struct Quad {
     pub vertex_buffer: wgpu::Buffer,
     pub vertices_pos: Range<wgpu::BufferAddress>,
@@ -155,6 +157,7 @@ pub struct Quad {
     pub vertices_pos_color: Range<wgpu::BufferAddress>,
     pub vertices_filter: Range<wgpu::BufferAddress>,
     pub index_buffer: wgpu::Buffer,
+    pub batch_quad_index_buffer: wgpu::Buffer,
     pub indices_quad: Range<u32>,
     pub indices_line: Range<u32>,
     pub indices_line_rect: Range<u32>,
@@ -252,6 +255,17 @@ impl Quad {
             contents: bytemuck::cast_slice(&[0, 1, 2, 0, 2, 3, 0, 1, 2, 3, 0]),
             usage: wgpu::BufferUsages::INDEX,
         });
+        let mut batch_indices = Vec::with_capacity((MAX_BATCHED_QUADS * 6) as usize);
+        for q in 0..MAX_BATCHED_QUADS {
+            let base = q * 4;
+            batch_indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        let batch_quad_index_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Batched quad indices"),
+                contents: bytemuck::cast_slice(&batch_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
         let indices_quad = 0..6;
         let indices_line = 0..2;
         let indices_line_rect = 6..11;
@@ -264,6 +278,7 @@ impl Quad {
             vertices_pos_color,
             vertices_filter: filter_vertices,
             index_buffer,
+            batch_quad_index_buffer,
             indices_quad,
             indices_line,
             indices_line_rect,

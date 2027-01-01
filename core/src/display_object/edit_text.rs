@@ -22,7 +22,9 @@ use crate::events::{
     ClipEvent, ClipEventResult, ImeCursorArea, ImeEvent, ImeNotification, ImePurpose,
     PlayerNotification, TextControlCode,
 };
-use crate::font::{CachedGlyph, EvalParameters, FontLike, FontSet, FontType, TextRenderSettings};
+use crate::font::{
+    CachedGlyph, EvalParameters, FontLike, FontSet, FontType, GlyphRenderData, TextRenderSettings,
+};
 use crate::html;
 use crate::html::StyleSheet;
 use crate::html::{
@@ -1525,6 +1527,7 @@ impl<'gc> EditText<'gc> {
                 let baseline_py = (base_matrix.ty.to_pixels()
                     + ascent.to_pixels() * base_matrix.d as f64)
                     .round() as i32;
+                let mut glyph_cache = context.library.embedded_glyph_cache().borrow_mut();
                 font.evaluate_with_font(
                     text,
                     params,
@@ -1545,18 +1548,14 @@ impl<'gc> EditText<'gc> {
                                 subpixel_x = 0;
                             }
 
-                            let cached = context
-                                .library
-                                .embedded_glyph_cache()
-                                .borrow_mut()
-                                .get_or_rasterize(
-                                    resolved_font,
-                                    glyph.character(),
-                                    &glyph,
-                                    screen_ppem,
-                                    subpixel_x as u8,
-                                    thickness,
-                                );
+                            let cached = glyph_cache.get_or_rasterize(
+                                resolved_font,
+                                glyph.character(),
+                                &glyph,
+                                screen_ppem,
+                                subpixel_x as u8,
+                                thickness,
+                            );
 
                             let is_selected = matches!(
                                 visible_selection,
@@ -1605,15 +1604,42 @@ impl<'gc> EditText<'gc> {
                                     if let Some(render_data) =
                                         glyph.glyph_render_data(context.renderer)
                                     {
-                                        context.transform_stack.push(&Transform {
-                                            matrix: transform.matrix,
-                                            color_transform,
+                                        let fallback_transform = Transform {
+                                            matrix: base_transform.matrix * transform.matrix,
+                                            color_transform: base_transform.color_transform
+                                                * color_transform,
                                             perspective_projection: transform
                                                 .perspective_projection,
-                                            tz: transform.tz,
-                                        });
-                                        render_data.render(context);
-                                        context.transform_stack.pop();
+                                            tz: base_transform.tz + transform.tz,
+                                        };
+                                        match render_data {
+                                            GlyphRenderData::Shape(shape_handle) => {
+                                                context
+                                                    .commands
+                                                    .render_shape(shape_handle, fallback_transform);
+                                            }
+                                            GlyphRenderData::AtlasGlyph(atlas_glyph) => {
+                                                if let Some(handle) =
+                                                    atlas_glyph.atlas_handle(context.renderer)
+                                                {
+                                                    let matrix = fallback_transform.matrix
+                                                        * Matrix::translate(
+                                                            atlas_glyph.tx(),
+                                                            atlas_glyph.ty(),
+                                                        );
+                                                    context.commands.render_bitmap(
+                                                        handle,
+                                                        Transform {
+                                                            matrix,
+                                                            ..fallback_transform
+                                                        },
+                                                        true,
+                                                        PixelSnapping::Auto,
+                                                        atlas_glyph.atlas_region(),
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
