@@ -25,6 +25,14 @@ export class PlayerV1Impl implements PlayerV1 {
         return this.#inner.metadata;
     }
 
+    get rendererName(): string | null {
+        return this.#inner.rendererName;
+    }
+
+    get rendererDebugInfo(): string {
+        return this.#inner.rendererDebugInfo;
+    }
+
     get loadedConfig(): URLLoadOptions | DataLoadOptions | null {
         return this.#inner.loadedConfig ?? null;
     }

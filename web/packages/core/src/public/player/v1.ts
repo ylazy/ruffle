@@ -53,6 +53,19 @@ export interface PlayerV1 {
     get metadata(): MovieMetadata | null;
 
     /**
+     * The internal name of the active render backend currently used by this player
+     * (for example, `"webgpu"`, `"wgpu-webgl"`, `"webgl"`, or `"canvas"`),
+     * or `null` if no instance has been created yet.
+     */
+    get rendererName(): string | null;
+
+    /**
+     * Detailed debug information about the active render backend and graphics adapter,
+     * or an empty string if no instance has been created yet.
+     */
+    get rendererDebugInfo(): string;
+
+    /**
      * Reloads the player, as if you called {@link load} with the same config as the last time it was called.
      *
      * If this player has never been loaded, this method will return an error.

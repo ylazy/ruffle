@@ -198,7 +198,8 @@ export class InnerPlayer {
     _readyState: ReadyState;
 
     private panicked = false;
-    private rendererDebugInfo = "";
+    private _rendererDebugInfo = "";
+    private _rendererName: string | null = null;
 
     private longPressTimer: ReturnType<typeof setTimeout> | null = null;
     private pointerDownPosition: Point | null = null;
@@ -750,7 +751,7 @@ export class InnerPlayer {
             throw e;
         });
 
-        this.rendererDebugInfo = this.instance!.renderer_debug_info();
+        this._rendererDebugInfo = this.instance!.renderer_debug_info() ?? "";
 
         // Show a hardware acceleration warning when software rendering is detected.
         // The device type is unreliable through WebGL/ANGLE (always "Other"), so we
@@ -764,7 +765,7 @@ export class InnerPlayer {
             "softpipe",
         ];
         const isSoftwareRenderer = softwareRendererIndicators.some(
-            (indicator) => this.rendererDebugInfo.includes(indicator),
+            (indicator) => this._rendererDebugInfo.includes(indicator),
         );
         if (isSoftwareRenderer) {
             this.container.addEventListener(
@@ -777,6 +778,11 @@ export class InnerPlayer {
         }
 
         const actuallyUsedRendererName = this.instance!.renderer_name();
+        this._rendererName =
+            typeof actuallyUsedRendererName === "string" &&
+            actuallyUsedRendererName.length > 0
+                ? actuallyUsedRendererName
+                : null;
         const constructor = this.instance!.constructor as typeof RuffleHandle;
 
         console.log(
@@ -869,6 +875,14 @@ export class InnerPlayer {
         }
     }
 
+    get rendererName(): string | null {
+        return this._rendererName;
+    }
+
+    get rendererDebugInfo(): string {
+        return this._rendererDebugInfo;
+    }
+
     /**
      * Destroys the currently running instance of Ruffle.
      */
@@ -877,6 +891,8 @@ export class InnerPlayer {
             this.stopBackgroundTick();
             this.instance.destroy();
             this.instance = null;
+            this._rendererName = null;
+            this._rendererDebugInfo = "";
             this.metadata = null;
             this._readyState = ReadyState.HaveNothing;
             console.log("Ruffle instance destroyed.");
@@ -2042,7 +2058,7 @@ export class InnerPlayer {
         result += `Allows script access: ${
             this.loadedConfig ? this.loadedConfig.allowScriptAccess : false
         }\n`;
-        result += `${this.rendererDebugInfo}\n`;
+        result += `${this._rendererDebugInfo}\n`;
         result += this.debugPlayerInfo();
 
         result += "\n# Page Info\n";
