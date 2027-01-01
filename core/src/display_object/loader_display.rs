@@ -97,6 +97,11 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
     }
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
+        // Nothing that needs an `enter_frame` visit has changed here since the last frame.
+        if self.base().enter_frame_idle() {
+            return;
+        }
+
         let skip_frame = self.base().should_skip_next_enter_frame();
         for child in self.iter_render_list() {
             // See MovieClip::enter_frame for an explanation of this.
@@ -106,6 +111,17 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
             child.enter_frame(context);
         }
         self.base().set_skip_next_enter_frame(false);
+        self.base()
+            .set_enter_frame_idle(self.iter_render_list().all(|child| {
+                !child.may_need_enter_frame()
+                    && child
+                        .parent()
+                        .is_some_and(|parent| DisplayObject::ptr_eq(parent, self.into()))
+            }));
+    }
+
+    fn may_need_enter_frame(self) -> bool {
+        !self.base().enter_frame_idle()
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {

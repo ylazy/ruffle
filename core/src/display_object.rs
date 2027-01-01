@@ -705,12 +705,23 @@ impl<'gc> DisplayObjectBase<'gc> {
         self.set_flag(DisplayObjectFlags::FRAME_SCRIPTS_IDLE, value);
     }
 
+    pub fn enter_frame_idle(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::ENTER_FRAME_IDLE)
+    }
+
+    pub fn set_enter_frame_idle(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::ENTER_FRAME_IDLE, value);
+    }
+
     pub fn should_skip_next_enter_frame(&self) -> bool {
         self.contains_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME)
     }
 
     pub fn set_skip_next_enter_frame(&self, skip: bool) {
         self.set_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME, skip);
+        if skip {
+            self.set_flag(DisplayObjectFlags::ENTER_FRAME_IDLE, false);
+        }
     }
 
     fn set_avm1_removed(&self, value: bool) {
@@ -2072,6 +2083,7 @@ pub trait TDisplayObject<'gc>:
         // and the old parent, which may keep it in its display list, won't be told about it anymore.
         for parent in [old_parent, parent].into_iter().flatten() {
             parent.invalidate_frame_scripts();
+            parent.invalidate_enter_frame();
         }
 
         if parent_removed {
@@ -2660,6 +2672,25 @@ pub trait TDisplayObject<'gc>:
     fn invalidate_frame_scripts(self) {
         for object in core::iter::successors(Some(self), |object| object.parent()) {
             object.base().set_frame_scripts_idle(false);
+        }
+    }
+
+    /// Whether this object, or one of its children, may have work to do during `enter_frame`.
+    ///
+    /// Objects that cannot advance a timeline or carry `skip_next_enter_frame` for
+    /// descendants can stay idle and skip recursive traversal during `enter_frame`.
+    fn may_need_enter_frame(self) -> bool {
+        false
+    }
+
+    /// Marks this object and its ancestors as needing an `enter_frame` visit.
+    fn invalidate_enter_frame(self) {
+        let mut object = Some(self.into());
+        while let Some(flagged) =
+            object.filter(|object: &DisplayObject<'gc>| object.base().enter_frame_idle())
+        {
+            flagged.base().set_enter_frame_idle(false);
+            object = flagged.parent();
         }
     }
 
@@ -3335,6 +3366,10 @@ bitflags! {
         /// Whether `run_frame_scripts` has nothing to run for this object and its children.
         /// It's unset on an object and its ancestors whenever that may have changed.
         const FRAME_SCRIPTS_IDLE      = 1 << 19;
+
+        /// Whether `enter_frame` has nothing to do for this object and its children.
+        /// It's unset on an object and its ancestors whenever that may have changed.
+        const ENTER_FRAME_IDLE        = 1 << 20;
     }
 }
 

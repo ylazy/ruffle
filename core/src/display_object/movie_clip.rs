@@ -404,6 +404,7 @@ impl<'gc> MovieClip<'gc> {
         write.flags.set(MovieClipFlags::PLAYING);
         write.current_frame.set(0);
         write.audio_stream.take();
+        self.invalidate_enter_frame();
     }
 
     pub fn set_initialized(self) {
@@ -884,7 +885,8 @@ impl<'gc> MovieClip<'gc> {
     }
 
     pub fn play(self) {
-        self.0.play()
+        self.0.play();
+        self.invalidate_enter_frame();
     }
 
     pub fn prev_frame(self, context: &mut UpdateContext<'gc>) {
@@ -1854,6 +1856,8 @@ impl<'gc> MovieClip<'gc> {
                     .or_insert_with(|| QueuedTagList::None);
 
                 bucket.queue_add(new_tag);
+                drop(queued_tags);
+                self.invalidate_enter_frame();
 
                 return;
             }
@@ -2590,6 +2594,18 @@ impl<'gc> MovieClip<'gc> {
     }
 
     /// Whether another `run_frame_scripts` would do nothing for this clip and its children.
+    fn has_nothing_to_enter_frame(self) -> bool {
+        !self.base().should_skip_next_enter_frame()
+            && (!self.movie().is_action_script_3()
+                || (!self.playing() && self.0.queued_tags.borrow().is_empty()))
+            && self.iter_render_list().all(|child| {
+                !child.may_need_enter_frame()
+                    && child
+                        .parent()
+                        .is_some_and(|parent| DisplayObject::ptr_eq(parent, self.into()))
+            })
+    }
+
     fn has_no_frame_scripts_to_run(self) -> bool {
         // `run_local_frame_scripts` runs a pending script and a queued goto, and nothing else.
         let queued_goto = self.0.queued_goto.take();
@@ -2627,6 +2643,11 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
+        // Nothing that needs an `enter_frame` visit has changed here since the last frame.
+        if self.base().enter_frame_idle() {
+            return;
+        }
+
         let skip_frame = self.base().should_skip_next_enter_frame();
         //Child removals from looping gotos appear to resolve in reverse order.
         for child in self.iter_render_list().rev() {
@@ -2661,20 +2682,29 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             // PlaceObject tags execute at this time.
             // Note that this is NOT when constructors run; that happens later
             // after tags have executed.
-            let data = self.0.shared.get().swf_data.clone();
-            let place_actions = self.unqueue_filtered(|q| q.unqueue_add());
+            if !self.0.queued_tags.borrow().is_empty() {
+                let data = self.0.shared.get().swf_data.clone();
+                let place_actions = self.unqueue_filtered(|q| q.unqueue_add());
 
-            for (_, tag) in place_actions {
-                let mut reader = data.read_from(tag.tag_start);
-                let QueuedTagAction::Place(version) = tag.tag_type else {
-                    unreachable!()
-                };
+                for (_, tag) in place_actions {
+                    let mut reader = data.read_from(tag.tag_start);
+                    let QueuedTagAction::Place(version) = tag.tag_type else {
+                        unreachable!()
+                    };
 
-                if let Err(e) = self.place_object(context, &mut reader, version) {
-                    tracing::error!("Error running queued tag: {:?}, got {}", tag.tag_type, e);
+                    if let Err(e) = self.place_object(context, &mut reader, version) {
+                        tracing::error!("Error running queued tag: {:?}, got {}", tag.tag_type, e);
+                    }
                 }
             }
         }
+
+        self.base()
+            .set_enter_frame_idle(self.has_nothing_to_enter_frame());
+    }
+
+    fn may_need_enter_frame(self) -> bool {
+        !self.base().enter_frame_idle()
     }
 
     /// Construct objects placed on this frame.
@@ -4565,6 +4595,8 @@ impl<'gc, 'a> MovieClip<'gc> {
             .or_insert_with(|| QueuedTagList::None);
 
         bucket.queue_add(new_tag);
+        drop(queued_tags);
+        self.invalidate_enter_frame();
 
         Ok(())
     }
@@ -4645,6 +4677,8 @@ impl<'gc, 'a> MovieClip<'gc> {
             .or_insert_with(|| QueuedTagList::None);
 
         bucket.queue_remove(new_tag);
+        drop(queued_tags);
+        self.invalidate_enter_frame();
 
         Ok(())
     }

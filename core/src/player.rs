@@ -3709,4 +3709,46 @@ mod frame_pacing_tests {
         player.run_frame();
         assert!(player.needs_render());
     }
+
+    #[test]
+    fn enter_frame_idle_marks_static_clips_and_wakes_on_play() {
+        use crate::display_object::{MovieClip, TDisplayObjectContainer};
+
+        let player = PlayerBuilder::new()
+            .with_movie(SwfMovieData::empty(10, None))
+            .with_frame_rate(Some(60.0))
+            .with_tick_mode(TickMode::ConstantRate)
+            .with_autoplay(true)
+            .build();
+        let mut player = player.lock().unwrap();
+
+        let (initially_idle, after_enter_frame_idle, after_play_idle, after_add_child_idle) =
+            player.mutate_with_update_context(|context| {
+                let mut root = context.stage.root_clip().unwrap().as_movie_clip().unwrap();
+                let initially_idle = root.base().enter_frame_idle();
+
+                root.enter_frame(context);
+                let after_enter_frame_idle = root.base().enter_frame_idle();
+
+                root.play();
+                let after_play_idle = root.base().enter_frame_idle();
+
+                root.enter_frame(context);
+                let child = MovieClip::new(root.movie(), context.gc());
+                root.insert_at_index(context, child.into(), 0);
+                let after_add_child_idle = root.base().enter_frame_idle();
+
+                (
+                    initially_idle,
+                    after_enter_frame_idle,
+                    after_play_idle,
+                    after_add_child_idle,
+                )
+            });
+
+        assert!(!initially_idle);
+        assert!(after_enter_frame_idle);
+        assert!(!after_play_idle);
+        assert!(!after_add_child_idle);
+    }
 }
