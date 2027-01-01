@@ -94,6 +94,17 @@ pub trait FontLike<'gc> {
         params: EvalParameters,
         mut glyph_func: impl FnMut(usize, &Transform, GlyphRef, Twips, Twips),
     ) {
+        self.evaluate_with_font(text, params, |pos, transform, glyph, _font, advance, x| {
+            glyph_func(pos, transform, glyph, advance, x);
+        });
+    }
+
+    fn evaluate_with_font(
+        &self,
+        text: &WStr,
+        params: EvalParameters,
+        mut glyph_func: impl FnMut(usize, &Transform, GlyphRef, Option<Font<'gc>>, Twips, Twips),
+    ) {
         let mut transform: Transform = Default::default();
         transform.color_transform.set_mult_color(params.color);
 
@@ -113,7 +124,8 @@ pub trait FontLike<'gc> {
         while let Some((pos, c)) = char_indices.next() {
             if let Some(resolution) = self.resolve_glyph(c) {
                 let glyph = resolution.glyph;
-                let scale = params.height.get() as f32 / resolution.font.scale();
+                let resolved_font = resolution.font;
+                let scale = params.height.get() as f32 / resolved_font.scale();
                 let mut advance = glyph.advance();
                 if kerning_enabled {
                     let next_char = char_indices.peek().map(|(_, ch)| *ch);
@@ -144,7 +156,14 @@ pub trait FontLike<'gc> {
                     Twips::ZERO
                 };
 
-                glyph_func(pos, &transform, glyph, twips_advance, x);
+                glyph_func(
+                    pos,
+                    &transform,
+                    glyph,
+                    Some(resolved_font),
+                    twips_advance,
+                    x,
+                );
 
                 // Step horizontally.
                 transform.matrix.tx += twips_advance;
@@ -152,7 +171,14 @@ pub trait FontLike<'gc> {
             } else {
                 // No glyph, zero advance.  This makes it possible to use this method for purposes
                 // other than rendering the font, e.g. measurement, iterating over characters.
-                glyph_func(pos, &transform, Glyph::empty(c).as_ref(), Twips::ZERO, x);
+                glyph_func(
+                    pos,
+                    &transform,
+                    Glyph::empty(c).as_ref(),
+                    None,
+                    Twips::ZERO,
+                    x,
+                );
             }
         }
     }

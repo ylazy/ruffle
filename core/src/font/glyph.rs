@@ -207,6 +207,17 @@ impl Glyph {
         }
     }
 
+    pub fn with_swf_shape<R>(&self, f: impl FnOnce(&swf::Shape) -> R) -> Option<R> {
+        match &self.shape {
+            GlyphShape::Swf(glyph) => {
+                let mut glyph = glyph.borrow_mut();
+                let (shape, _) = glyph.shape();
+                Some(f(shape))
+            }
+            _ => None,
+        }
+    }
+
     pub fn hit_test(&self, point: Point<Twips>, local_matrix: &Matrix) -> bool {
         self.shape.hit_test(point, local_matrix)
     }

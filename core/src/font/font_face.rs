@@ -84,10 +84,10 @@ impl std::fmt::Debug for FontFileData {
 /// Font files may contain multiple individual font faces, but those font faces
 /// may reuse the same Glyph from the same file. For this reason, glyphs are
 /// reused where possible.
-#[derive(Debug)]
 pub struct FontFace {
     data: FontFileData,
     glyphs: Vec<OnceCell<Option<Glyph>>>,
+    skrifa_font: OnceCell<Option<skrifa::Font>>,
     font_index: u32,
 
     ascender: i32,
@@ -95,6 +95,21 @@ pub struct FontFace {
     leading: i16,
     scale: f32,
     might_have_kerning: bool,
+}
+
+impl std::fmt::Debug for FontFace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontFace")
+            .field("data", &self.data)
+            .field("glyphs_len", &self.glyphs.len())
+            .field("font_index", &self.font_index)
+            .field("ascender", &self.ascender)
+            .field("descender", &self.descender)
+            .field("leading", &self.leading)
+            .field("scale", &self.scale)
+            .field("might_have_kerning", &self.might_have_kerning)
+            .finish()
+    }
 }
 
 impl FontFace {
@@ -122,12 +137,19 @@ impl FontFace {
             data,
             font_index,
             glyphs,
+            skrifa_font: OnceCell::new(),
             ascender,
             descender,
             leading,
             scale,
             might_have_kerning,
         })
+    }
+
+    pub fn skrifa_font(&self) -> Option<&skrifa::Font> {
+        self.skrifa_font
+            .get_or_init(|| skrifa::Font::new(self.data().to_vec(), self.font_index))
+            .as_ref()
     }
 
     pub fn font_index(&self) -> u32 {

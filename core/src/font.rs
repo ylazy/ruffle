@@ -5,6 +5,7 @@ mod font_like;
 mod font_renderer;
 mod font_set;
 mod glyph;
+mod rasterizer;
 mod text_render_settings;
 
 pub use atlas::{FontAtlas, FontAtlasGlyph, FontAtlases};
@@ -15,11 +16,19 @@ pub use font_renderer::FontRenderer;
 pub use font_renderer::FontRendererGlyphSource;
 pub use font_set::FontSet;
 pub use glyph::Glyph;
+pub use rasterizer::{CachedGlyph, EmbeddedGlyphCache};
 pub use text_render_settings::TextRenderSettings;
 
 use crate::font::glyph::GlyphRef;
 use crate::string::WStr;
 use gc_arena::{Collect, Gc, Mutation};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_FONT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_font_id() -> u64 {
+    NEXT_FONT_ID.fetch_add(1, Ordering::Relaxed)
+}
 use ruffle_macros::Avm2Enum;
 use ruffle_render::backend::RenderBackend;
 use std::hash::{Hash, Hasher};
@@ -309,6 +318,7 @@ pub struct Font<'gc>(Gc<'gc, FontData>);
 #[derive(Debug, Collect)]
 #[collect(require_static)]
 struct FontData {
+    id: u64,
     glyphs: GlyphSource,
 
     /// The identity of the font.
@@ -342,6 +352,7 @@ impl<'gc> Font<'gc> {
         Ok(Font(Gc::new(
             gc_context,
             FontData {
+                id: next_font_id(),
                 glyphs: GlyphSource::FontFace { metrics, face },
                 descriptor,
                 font_type,
@@ -377,6 +388,7 @@ impl<'gc> Font<'gc> {
         Font(Gc::new(
             gc_context,
             FontData {
+                id: next_font_id(),
                 glyphs: if glyphs.is_empty() {
                     GlyphSource::Empty
                 } else {
@@ -452,6 +464,7 @@ impl<'gc> Font<'gc> {
         Font(Gc::new(
             gc_context,
             FontData {
+                id: next_font_id(),
                 glyphs: if glyphs.is_empty() {
                     GlyphSource::Empty
                 } else {
@@ -510,6 +523,7 @@ impl<'gc> Font<'gc> {
         Font(Gc::new(
             gc_context,
             FontData {
+                id: next_font_id(),
                 glyphs: GlyphSource::ExternalRenderer(FontRendererGlyphSource::new(font_renderer)),
                 descriptor,
                 font_type: FontType::Device,
@@ -527,6 +541,7 @@ impl<'gc> Font<'gc> {
         Font(Gc::new(
             gc_context,
             FontData {
+                id: next_font_id(),
                 glyphs: GlyphSource::Empty,
                 descriptor,
                 font_type,
@@ -536,8 +551,70 @@ impl<'gc> Font<'gc> {
         ))
     }
 
+    pub fn id(self) -> u64 {
+        self.0.id
+    }
+
     pub fn as_ptr(self) -> *const () {
         Gc::as_ptr(self.0).cast()
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn rasterize_for_atlas(
+        self,
+        character: char,
+        glyph: &Glyph,
+        ppem_q: u16,
+        ppem_quantized: f32,
+        subpixel_x: u8,
+        thickness: f32,
+        cache: &mut EmbeddedGlyphCache,
+    ) -> CachedGlyph {
+        let subpixel_dx = subpixel_x as f32 * 0.25;
+        match &self.0.glyphs {
+            GlyphSource::FontFace { face, .. } => {
+                let Some(skrifa_font) = face.skrifa_font() else {
+                    return CachedGlyph::FallbackVector;
+                };
+                let Some(glyph_id) = skrifa_font.charmap().map_unicode(character) else {
+                    return CachedGlyph::Empty;
+                };
+                let scaler = cache.get_or_create_scaler(self.0.id, ppem_q, skrifa_font);
+                let Some(outline) = scaler.outline(glyph_id) else {
+                    return CachedGlyph::Empty;
+                };
+                let mut rasterizer = rasterizer::AnalyticalRasterizer::new();
+                let mut adapter = rasterizer::SkrifaPathAdapter {
+                    rasterizer: &mut rasterizer,
+                    subpixel_dx,
+                };
+                if outline
+                    .draw(skrifa::DrawMemory::Scratch, &mut adapter)
+                    .is_err()
+                {
+                    return CachedGlyph::FallbackVector;
+                }
+                match rasterizer.finish(thickness) {
+                    Ok(Some((bitmap, ox, oy))) => cache.pack_bitmap(bitmap, ox, oy),
+                    Ok(None) => CachedGlyph::Empty,
+                    Err(()) => CachedGlyph::FallbackVector,
+                }
+            }
+            GlyphSource::Memory { metrics, .. } => {
+                if metrics.scale <= 0.0 {
+                    return CachedGlyph::FallbackVector;
+                }
+                let scale = ppem_quantized / metrics.scale;
+                match glyph.with_swf_shape(|shape| {
+                    rasterizer::rasterize_swf_glyph(shape, scale, subpixel_dx, thickness)
+                }) {
+                    Some(Ok(Some((bitmap, ox, oy)))) => cache.pack_bitmap(bitmap, ox, oy),
+                    Some(Ok(None)) => CachedGlyph::Empty,
+                    _ => CachedGlyph::FallbackVector,
+                }
+            }
+            GlyphSource::ExternalRenderer(_) | GlyphSource::Empty => CachedGlyph::FallbackVector,
+        }
     }
 
     #[cfg(feature = "egui")]

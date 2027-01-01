@@ -22,7 +22,7 @@ use crate::events::{
     ClipEvent, ClipEventResult, ImeCursorArea, ImeEvent, ImeNotification, ImePurpose,
     PlayerNotification, TextControlCode,
 };
-use crate::font::{EvalParameters, FontLike, FontSet, FontType, TextRenderSettings};
+use crate::font::{CachedGlyph, EvalParameters, FontLike, FontSet, FontType, TextRenderSettings};
 use crate::html;
 use crate::html::StyleSheet;
 use crate::html::{
@@ -43,6 +43,7 @@ use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::{Avm2Enum, istr};
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::backend::null::NullBitmapSource;
+use ruffle_render::bitmap::PixelSnapping;
 use ruffle_render::commands::Command as RenderCommand;
 use ruffle_render::commands::CommandHandler;
 use ruffle_render::matrix::Matrix;
@@ -1422,10 +1423,25 @@ impl<'gc> EditText<'gc> {
             // Fast path: reuse or lazily build 64-glyph merged SWF vector chunks so static
             // text fields issue O(visible_chunks) GPU draw calls instead of one per character.
             let base_transform = context.transform_stack.transform();
+            let base_matrix = base_transform.matrix;
+            let screen_ppem = params.height().to_pixels() as f32 * base_matrix.a;
+            let use_embedded_atlas = lbox.is_text_box()
+                && font.font_type().is_embedded()
+                && context.stage.quality() != StageQuality::Low
+                && (self.render_settings().is_advanced() || self.is_fte())
+                && base_transform.perspective_projection.is_none()
+                && base_matrix.b.abs() <= 1e-4
+                && base_matrix.c.abs() <= 1e-4
+                && base_matrix.a > 0.0
+                && base_matrix.d > 0.0
+                && (base_matrix.a - base_matrix.d).abs() <= base_matrix.a * 0.02
+                && (4.0..=128.0).contains(&screen_ppem);
+
             let effective_opaque = params.color.a == 255
                 && base_transform.color_transform.a_multiply >= Fixed8::ONE
                 && base_transform.color_transform.a_add >= 0;
-            let can_use_merged = lbox.is_text_box()
+            let can_use_merged = !use_embedded_atlas
+                && lbox.is_text_box()
                 && !range_selection_overlaps
                 && effective_opaque
                 && params.letter_spacing >= Twips::ZERO
@@ -1500,6 +1516,118 @@ impl<'gc> EditText<'gc> {
                             .unwrap_or(Twips::ZERO)
                     };
                 }
+            } else if use_embedded_atlas {
+                let thickness = if self.render_settings().is_advanced() {
+                    self.render_settings().thickness()
+                } else {
+                    0.0
+                };
+                let baseline_py = (base_matrix.ty.to_pixels()
+                    + ascent.to_pixels() * base_matrix.d as f64)
+                    .round() as i32;
+                font.evaluate_with_font(
+                    text,
+                    params,
+                    |pos, transform, glyph, resolved_font, advance, x| {
+                        let glyph_visible = match box_clip_x {
+                            Some((min_x, max_x)) => x + advance >= min_x && x <= max_x,
+                            None => true,
+                        };
+                        if glyph_visible && let Some(resolved_font) = resolved_font {
+                            let screen_x = (base_matrix.tx.to_pixels()
+                                + x.to_pixels() * base_matrix.a as f64)
+                                as f32;
+                            let mut baseline_px = screen_x.floor() as i32;
+                            let mut subpixel_x =
+                                ((screen_x - baseline_px as f32) * 4.0).round() as i32;
+                            if subpixel_x >= 4 {
+                                baseline_px += 1;
+                                subpixel_x = 0;
+                            }
+
+                            let cached = context
+                                .library
+                                .embedded_glyph_cache()
+                                .borrow_mut()
+                                .get_or_rasterize(
+                                    resolved_font,
+                                    glyph.character(),
+                                    &glyph,
+                                    screen_ppem,
+                                    subpixel_x as u8,
+                                    thickness,
+                                );
+
+                            let is_selected = matches!(
+                                visible_selection,
+                                Some(sel) if sel.contains(start + pos)
+                            );
+                            let color_transform = if is_selected {
+                                match context.player_runtime {
+                                    PlayerRuntime::AIR => {
+                                        ColorTransform::multiply_from(Color::BLACK)
+                                    }
+                                    PlayerRuntime::FlashPlayer => ColorTransform::IDENTITY,
+                                }
+                            } else {
+                                transform.color_transform
+                            };
+
+                            match cached {
+                                CachedGlyph::Glyph {
+                                    atlas_glyph,
+                                    offset_x,
+                                    offset_y,
+                                } => {
+                                    if let Some(handle) = atlas_glyph.atlas_handle(context.renderer)
+                                    {
+                                        let glyph_transform = Transform {
+                                            matrix: Matrix::translate(
+                                                Twips::from_pixels((baseline_px + offset_x) as f64),
+                                                Twips::from_pixels((baseline_py + offset_y) as f64),
+                                            ),
+                                            color_transform: base_transform.color_transform
+                                                * color_transform,
+                                            perspective_projection: None,
+                                            tz: base_transform.tz,
+                                        };
+                                        context.commands.render_bitmap(
+                                            handle,
+                                            glyph_transform,
+                                            false,
+                                            PixelSnapping::Always,
+                                            atlas_glyph.atlas_region(),
+                                        );
+                                    }
+                                }
+                                CachedGlyph::Empty => {}
+                                CachedGlyph::FallbackVector => {
+                                    if let Some(render_data) =
+                                        glyph.glyph_render_data(context.renderer)
+                                    {
+                                        context.transform_stack.push(&Transform {
+                                            matrix: transform.matrix,
+                                            color_transform,
+                                            perspective_projection: transform
+                                                .perspective_projection,
+                                            tz: transform.tz,
+                                        });
+                                        render_data.render(context);
+                                        context.transform_stack.pop();
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(caret) = caret {
+                            if pos == caret {
+                                caret_x = x;
+                            } else if caret > 0 && pos == caret - 1 {
+                                caret_x = x + advance;
+                            }
+                        }
+                    },
+                );
             } else {
                 font.evaluate(
                     text,

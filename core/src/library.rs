@@ -13,8 +13,9 @@ use ruffle_wstr::{WStr, WString};
 use swf::CharacterId;
 
 use crate::backend::ui::{FontDefinition, UiBackend};
-use crate::font::DefaultFont;
+use crate::font::{DefaultFont, EmbeddedGlyphCache};
 use fnv::{FnvHashMap, FnvHashSet};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[derive(Clone, Collect)]
@@ -440,6 +441,10 @@ pub struct Library<'gc> {
     /// A list of the symbols associated with specific AVM2 constructor
     /// prototypes.
     avm2_class_registry: Avm2ClassRegistry<'gc>,
+
+    /// Shared screen-space hinted analytical-AA glyph cache for embedded fonts.
+    #[collect(require_static)]
+    embedded_glyph_cache: RefCell<EmbeddedGlyphCache>,
 }
 
 impl<'gc> Library<'gc> {
@@ -453,7 +458,12 @@ impl<'gc> Library<'gc> {
             default_font_names: Default::default(),
             default_font_cache: Default::default(),
             avm2_class_registry: Default::default(),
+            embedded_glyph_cache: RefCell::new(EmbeddedGlyphCache::new()),
         }
+    }
+
+    pub fn embedded_glyph_cache(&self) -> &RefCell<EmbeddedGlyphCache> {
+        &self.embedded_glyph_cache
     }
 
     pub fn library_for_movie(&self, movie: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
